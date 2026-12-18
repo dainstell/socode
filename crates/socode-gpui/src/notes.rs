@@ -2065,6 +2065,36 @@ mod tests {
         visual.run_until_parked();
     }
 
+    fn click_at(
+        visual: &mut VisualTestContext,
+        position: gpui::Point<gpui::Pixels>,
+        click_count: usize,
+    ) {
+        visual.simulate_event(gpui::MouseDownEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers: Default::default(),
+            click_count,
+            first_mouse: false,
+        });
+        visual.simulate_event(gpui::MouseUpEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers: Default::default(),
+            click_count,
+        });
+        visual.run_until_parked();
+    }
+
+    fn double_click(visual: &mut VisualTestContext, selector: &str) {
+        let position = visual
+            .debug_bounds(Box::leak(selector.to_owned().into_boxed_str()))
+            .unwrap_or_else(|| panic!("{selector} is on screen"))
+            .center();
+        click_at(visual, position, 1);
+        click_at(visual, position, 2);
+    }
+
     fn new_board(cx: &mut TestAppContext) -> (gpui::WindowHandle<Notes>, VisualTestContext) {
         cx.update(|cx| {
             input::bind(cx);
@@ -2217,10 +2247,18 @@ mod tests {
                 })
                 .unwrap()
         };
-        // A task of its own opens nothing.
+        // A task of its own opens the task dialog, not the inspector.
         click(visual, &format!("kanban-card-{local}"));
         assert_eq!(inspected(visual), None);
         assert!(visual.debug_bounds("sprint-detail").is_none());
+        assert!(visual.debug_bounds("kanban-task-dialog").is_some());
+        window
+            .update(visual, |notes, _, cx| {
+                assert!(notes.kanban.update(cx, |board, cx| board.dismiss(cx)));
+            })
+            .unwrap();
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("kanban-task-dialog").is_none());
         // The monday task opens its card, read from the cached board.
         click(visual, &format!("kanban-card-{monday}"));
         visual.run_until_parked();
@@ -2279,6 +2317,7 @@ mod tests {
         click(visual, &format!("kanban-check-{a}"));
         assert_eq!(board(window, visual).task(&a).unwrap().column, Column::Done);
         assert!(board(window, visual).task(&a).unwrap().done_at.is_some());
+        assert!(visual.debug_bounds("kanban-task-dialog").is_none());
 
         let card = visual
             .debug_bounds(Box::leak(format!("kanban-card-{b}").into_boxed_str()))
@@ -2305,6 +2344,253 @@ mod tests {
             Column::Backlog
         );
         assert!(visual.debug_bounds("kanban-placeholder").is_none());
+        assert!(visual.debug_bounds("kanban-task-dialog").is_none());
+    }
+
+    #[gpui::test]
+    fn a_local_card_opens_its_dialog_on_a_single_click(cx: &mut TestAppContext) {
+        use socode_core::kanban::Column;
+        let (window, mut visual) = new_board(cx);
+        let visual = &mut visual;
+        let id = window
+            .update(visual, |notes, _, cx| {
+                notes.kanban.update(cx, |board, cx| {
+                    let mut next = Board::default();
+                    let id = next.add("Write release notes", 45, Column::Backlog, 1);
+                    next.update(&id, None, Some("Cover the new shortcut"), None, None);
+                    board.load(&next.to_json(), cx);
+                    id
+                })
+            })
+            .unwrap();
+        visual.run_until_parked();
+
+        click(visual, &format!("kanban-card-{id}"));
+        assert!(visual.debug_bounds("kanban-task-dialog").is_some());
+        window
+            .update(visual, |notes, window, cx| {
+                let kanban = notes.kanban.read(cx);
+                assert_eq!(kanban.dialog_title(cx), "Write release notes");
+                assert_eq!(kanban.dialog_notes(cx), "Cover the new shortcut");
+                assert!(kanban.dialog_title_focused(window, cx));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_double_click_on_a_local_card_keeps_the_dialog_open_and_preserves_notes(
+        cx: &mut TestAppContext,
+    ) {
+        use socode_core::kanban::Column;
+        let (window, mut visual) = new_board(cx);
+        let visual = &mut visual;
+        let (local, other, under) = window
+            .update(visual, |notes, _, cx| {
+                notes.kanban.update(cx, |board, cx| {
+                    let mut next = Board::default();
+                    let local = next.add("Write release notes", 30, Column::Backlog, 1);
+                    let other = next.add("Other task", 0, Column::Backlog, 1);
+                    // Fill This Week down into the center where the dialog sits.
+                    for i in 0..4 {
+                        next.add(&format!("Filler {i}"), 0, Column::ThisWeek, 1);
+                    }
+                    let under = next.add("Under dialog", 0, Column::ThisWeek, 1);
+                    board.load(&next.to_json(), cx);
+                    (local, other, under)
+                })
+            })
+            .unwrap();
+        visual.run_until_parked();
+
+        let local_pos = visual
+            .debug_bounds(Box::leak(format!("kanban-card-{local}").into_boxed_str()))
+            .unwrap()
+            .center();
+        double_click(visual, &format!("kanban-card-{local}"));
+        let dialog = visual
+            .debug_bounds("kanban-task-dialog")
+            .expect("dialog is open");
+        assert!(
+            !dialog.contains(&local_pos),
+            "local card sits outside the dialog"
+        );
+        assert!(board(window, visual).task(&local).is_some());
+        window
+            .update(visual, |notes, _, cx| {
+                assert_eq!(
+                    notes.kanban.read(cx).dialog_title(cx),
+                    "Write release notes"
+                );
+            })
+            .unwrap();
+
+        // Typing into notes and clicking the card again keeps the typed text.
+        click(visual, "kanban-dialog-notes");
+        visual.simulate_input("Draft notes");
+        visual.run_until_parked();
+        click(visual, &format!("kanban-card-{local}"));
+        assert!(visual.debug_bounds("kanban-task-dialog").is_some());
+        window
+            .update(visual, |notes, _, cx| {
+                assert_eq!(notes.kanban.read(cx).dialog_notes(cx), "Draft notes");
+            })
+            .unwrap();
+
+        // A second click of a double click landing on Delete, Cancel or Save does nothing.
+        for button in [
+            "kanban-dialog-delete",
+            "kanban-dialog-cancel",
+            "kanban-dialog-save",
+        ] {
+            let pos = visual.debug_bounds(button).unwrap().center();
+            click_at(visual, pos, 2);
+            assert!(
+                visual.debug_bounds("kanban-task-dialog").is_some(),
+                "click_count 2 on {button} must not close the dialog"
+            );
+            assert!(board(window, visual).task(&local).is_some());
+            assert_eq!(board(window, visual).task(&local).unwrap().notes, "");
+        }
+
+        // Clicking outside the dialog (another card) closes it without saving.
+        click(visual, &format!("kanban-card-{other}"));
+        assert!(visual.debug_bounds("kanban-task-dialog").is_none());
+        assert_eq!(board(window, visual).task(&local).unwrap().notes, "");
+
+        // A double click on a card sitting under the centered dialog also leaves it open.
+        let under_pos = visual
+            .debug_bounds(Box::leak(format!("kanban-card-{under}").into_boxed_str()))
+            .unwrap()
+            .center();
+        double_click(visual, &format!("kanban-card-{under}"));
+        let dialog = visual
+            .debug_bounds("kanban-task-dialog")
+            .expect("dialog is open");
+        assert!(
+            dialog.contains(&under_pos),
+            "under card sits beneath the centered dialog: dialog={dialog:?} under={under_pos:?}"
+        );
+        assert!(board(window, visual).task(&under).is_some());
+        window
+            .update(visual, |notes, _, cx| {
+                assert_eq!(notes.kanban.read(cx).dialog_title(cx), "Under dialog");
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_monday_card_opens_its_inspector_on_click_and_dialog_on_double_click(
+        cx: &mut TestAppContext,
+    ) {
+        use socode_core::kanban::{Column, TaskSource};
+        let seeded = crate::sprint_board::tests::seed();
+        let (window, mut visual) = new_board(cx);
+        let visual = &mut visual;
+        let data_dir = seeded.data_dir();
+        let monday = window
+            .update(visual, |notes, _, cx| {
+                notes.kanban.update(cx, |board, cx| {
+                    board.set_context(Some(data_dir), None);
+                    let mut next = Board::default();
+                    let source = TaskSource {
+                        provider: "monday".into(),
+                        item_id: "1".into(),
+                        board_id: "201".into(),
+                        url: "https://team.monday.com/boards/201/pulses/1".into(),
+                    };
+                    let monday = next.add_from_source("My login task", source, Column::Backlog, 1);
+                    board.load(&next.to_json(), cx);
+                    monday
+                })
+            })
+            .unwrap();
+        visual.run_until_parked();
+
+        click(visual, &format!("kanban-card-{monday}"));
+        visual.refresh().unwrap();
+        assert!(visual.debug_bounds("sprint-detail").is_some());
+        assert!(visual.debug_bounds("kanban-task-dialog").is_none());
+
+        double_click(visual, &format!("kanban-card-{monday}"));
+        assert!(visual.debug_bounds("kanban-task-dialog").is_some());
+        window
+            .update(visual, |notes, _, cx| {
+                assert_eq!(notes.kanban.read(cx).dialog_title(cx), "My login task");
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn dragging_a_local_card_moves_it_without_opening_the_dialog(cx: &mut TestAppContext) {
+        use socode_core::kanban::Column;
+        let (window, mut visual) = new_board(cx);
+        let visual = &mut visual;
+        let id = window
+            .update(visual, |notes, _, cx| {
+                notes.kanban.update(cx, |board, cx| {
+                    let mut next = Board::default();
+                    let id = next.add("Drag me", 0, Column::Today, 1);
+                    board.load(&next.to_json(), cx);
+                    id
+                })
+            })
+            .unwrap();
+        visual.run_until_parked();
+
+        let card = visual
+            .debug_bounds(Box::leak(format!("kanban-card-{id}").into_boxed_str()))
+            .unwrap();
+        let backlog = visual.debug_bounds("kanban-column-backlog").unwrap();
+        let to = backlog.center();
+        visual.simulate_mouse_down(card.center(), MouseButton::Left, Default::default());
+        visual.simulate_mouse_move(
+            card.center() + gpui::point(px(12.), px(0.)),
+            MouseButton::Left,
+            Default::default(),
+        );
+        visual.run_until_parked();
+        visual.simulate_mouse_move(to, MouseButton::Left, Default::default());
+        visual.run_until_parked();
+        visual.simulate_mouse_up(to, MouseButton::Left, Default::default());
+        visual.run_until_parked();
+
+        assert_eq!(
+            board(window, visual).task(&id).unwrap().column,
+            Column::Backlog
+        );
+        assert!(visual.debug_bounds("kanban-task-dialog").is_none());
+    }
+
+    #[gpui::test]
+    fn clicking_the_inline_time_field_opens_no_dialog(cx: &mut TestAppContext) {
+        use socode_core::kanban::Column;
+        let (window, mut visual) = new_board(cx);
+        let visual = &mut visual;
+        let id = window
+            .update(visual, |notes, _, cx| {
+                notes.kanban.update(cx, |board, cx| {
+                    let mut next = Board::default();
+                    let id = next.add("Timed task", 30, Column::Today, 1);
+                    board.load(&next.to_json(), cx);
+                    id
+                })
+            })
+            .unwrap();
+        visual.run_until_parked();
+
+        let card = visual
+            .debug_bounds(Box::leak(format!("kanban-card-{id}").into_boxed_str()))
+            .unwrap();
+        visual.simulate_mouse_move(card.center(), None, Default::default());
+        visual.run_until_parked();
+
+        click(visual, &format!("kanban-estimate-{id}"));
+        assert!(visual.debug_bounds("kanban-time-edit").is_some());
+        assert!(visual.debug_bounds("kanban-task-dialog").is_none());
+
+        click(visual, "kanban-time-edit");
+        assert!(visual.debug_bounds("kanban-time-edit").is_some());
+        assert!(visual.debug_bounds("kanban-task-dialog").is_none());
     }
 
     #[gpui::test]

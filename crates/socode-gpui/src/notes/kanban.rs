@@ -309,6 +309,21 @@ impl KanbanBoard {
         &self.board
     }
 
+    #[cfg(test)]
+    pub(crate) fn dialog_title(&self, cx: &App) -> String {
+        self.dialog_title.read(cx).content.to_string()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dialog_notes(&self, cx: &App) -> String {
+        self.dialog_notes.read(cx).content.to_string()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dialog_title_focused(&self, window: &Window, cx: &App) -> bool {
+        self.dialog_title.focus_handle(cx).is_focused(window)
+    }
+
     /// Closes the innermost open thing; false when nothing was open, so
     /// Escape can go on to close the view.
     pub(crate) fn dismiss(&mut self, cx: &mut Context<Self>) -> bool {
