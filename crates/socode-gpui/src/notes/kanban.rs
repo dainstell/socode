@@ -1,9 +1,9 @@
 //! A kanban note: Blitzit's four columns of task cards. Cards move by drag
 //! and drop or their arrows, carry an estimate and the time taken, and open
-//! in a dialog for their notes. The board lives in the note's body as JSON.
-//! A task that came from a monday.com card opens that card's detail (the
-//! Sprint board's sheet, `sprint_board::card_detail`) as an inspector on a
-//! click; a double click still edits the task itself.
+//! in a dialog for their notes on a single click. The board lives in the
+//! note's body as JSON. A task that came from a monday.com card opens that
+//! card's detail (the Sprint board's sheet, `sprint_board::card_detail`) as
+//! an inspector on a single click; a double click opens its task dialog.
 use crate::{
     input::{self, Input},
     popover::{Anchor, AnchorSlot, popover},
@@ -240,6 +240,13 @@ impl KanbanBoard {
     /// The open monday task's inspector, drawn by the note over its pane.
     pub(crate) fn inspector(&self) -> Option<Entity<CardDetail>> {
         self.inspector.as_ref().map(|i| i.view.clone())
+    }
+
+    fn is_monday_task(&self, id: &str) -> bool {
+        self.board
+            .task(id)
+            .and_then(|t| t.source.as_ref())
+            .is_some_and(|s| s.provider == "monday" && !s.item_id.is_empty())
     }
 
     /// Opens task `id`'s monday card in the inspector; a task from nowhere
@@ -528,6 +535,7 @@ impl KanbanBoard {
         };
         if editing {
             return div()
+                .debug_selector(|| "kanban-time-edit".into())
                 .w(px(56.))
                 .h(px(24.))
                 .px_1()
@@ -537,6 +545,7 @@ impl KanbanBoard {
                 .border_1()
                 .border_color(content(0.2))
                 .bg(content(0.05))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(self.time_input.clone())
                 .into_any_element();
         }
@@ -676,7 +685,10 @@ impl KanbanBoard {
             }))
             .on_drag(dragged, |task, _, _, cx| cx.new(|_| task.clone()))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                if event.click_count() >= 2 {
+                if this.dialog.as_deref() == Some(open_id.as_str()) {
+                    return;
+                }
+                if event.click_count() >= 2 || !this.is_monday_task(&open_id) {
                     this.open_dialog(open_id.clone(), window, cx);
                 } else {
                     this.open_inspector(&open_id, cx);
@@ -1234,6 +1246,7 @@ impl KanbanBoard {
                     .width(width)
                     .gap(0.)
                     .priority(60)
+                    .when_some(self.cards.get(id).cloned(), |p, slot| p.ignore(slot))
                     .on_dismiss(move |_, cx| {
                         let _ = weak.update(cx, |this, cx| {
                             this.dialog = None;
@@ -1280,9 +1293,10 @@ impl KanbanBoard {
                                     ),
                             )
                             .child(
-                                div()
-                                    .child(label("Notes"))
-                                    .child(field(self.dialog_notes.clone(), true)),
+                                div().child(label("Notes")).child(
+                                    field(self.dialog_notes.clone(), true)
+                                        .debug_selector(|| "kanban-dialog-notes".into()),
+                                ),
                             )
                             .child(
                                 div()
@@ -1295,9 +1309,13 @@ impl KanbanBoard {
                                             .hover(|s| s.bg(content(0.08)))
                                             .child(icon("trash", 14.).text_color(danger()))
                                             .child("Delete")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.remove(&remove, cx)
-                                            })),
+                                            .on_click(cx.listener(
+                                                move |this, event: &ClickEvent, _, cx| {
+                                                    if event.click_count() == 1 {
+                                                        this.remove(&remove, cx);
+                                                    }
+                                                },
+                                            )),
                                     )
                                     .child(div().flex_1())
                                     .child(
@@ -1305,10 +1323,14 @@ impl KanbanBoard {
                                             .text_color(content(0.7))
                                             .hover(|s| s.bg(content(0.08)))
                                             .child("Cancel")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.dialog = None;
-                                                cx.notify();
-                                            })),
+                                            .on_click(cx.listener(
+                                                |this, event: &ClickEvent, _, cx| {
+                                                    if event.click_count() == 1 {
+                                                        this.dialog = None;
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            )),
                                     )
                                     .child(
                                         button("kanban-dialog-save", "Save")
@@ -1316,9 +1338,13 @@ impl KanbanBoard {
                                             .text_color(ink)
                                             .hover(move |s| s.bg(content(0.85)).text_color(ink))
                                             .child("Save")
-                                            .on_click(
-                                                cx.listener(|this, _, _, cx| this.save_dialog(cx)),
-                                            ),
+                                            .on_click(cx.listener(
+                                                |this, event: &ClickEvent, _, cx| {
+                                                    if event.click_count() == 1 {
+                                                        this.save_dialog(cx);
+                                                    }
+                                                },
+                                            )),
                                     ),
                             ),
                     ),
