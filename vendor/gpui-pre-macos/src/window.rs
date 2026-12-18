@@ -456,8 +456,45 @@ unsafe fn build_window_class(name: &'static str, superclass: &Class) -> *const C
             window_did_enter_fullscreen as extern "C" fn(&Object, Sel, id),
         );
         decl.add_method(
+            sel!(windowDidFailToEnterFullScreen:),
+            window_did_fail_to_enter_fullscreen as extern "C" fn(&Object, Sel, id),
+        );
+        decl.add_method(
+            sel!(window:willUseFullScreenContentSize:),
+            window_will_use_fullscreen_content_size
+                as extern "C" fn(&Object, Sel, id, NSSize) -> NSSize,
+        );
+        decl.add_method(
+            sel!(customWindowsToEnterFullScreenForWindow:),
+            custom_windows_to_enter_fullscreen as extern "C" fn(&Object, Sel, id) -> id,
+        );
+        decl.add_method(
+            sel!(customWindowsToEnterFullScreenForWindow:onScreen:),
+            custom_windows_to_enter_fullscreen_on_screen
+                as extern "C" fn(&Object, Sel, id, id) -> id,
+        );
+        decl.add_method(
+            sel!(window:startCustomAnimationToEnterFullScreenWithDuration:),
+            window_start_custom_animation_to_enter_fullscreen
+                as extern "C" fn(&Object, Sel, id, f64),
+        );
+        decl.add_method(
+            sel!(window:startCustomAnimationToEnterFullScreenOnScreen:withDuration:),
+            window_start_custom_animation_to_enter_fullscreen_on_screen
+                as extern "C" fn(&Object, Sel, id, id, f64),
+        );
+        decl.add_method(
             sel!(windowWillExitFullScreen:),
             window_will_exit_fullscreen as extern "C" fn(&Object, Sel, id),
+        );
+        decl.add_method(
+            sel!(customWindowsToExitFullScreenForWindow:),
+            custom_windows_to_exit_fullscreen as extern "C" fn(&Object, Sel, id) -> id,
+        );
+        decl.add_method(
+            sel!(window:startCustomAnimationToExitFullScreenWithDuration:),
+            window_start_custom_animation_to_exit_fullscreen
+                as extern "C" fn(&Object, Sel, id, f64),
         );
         decl.add_method(
             sel!(windowDidFailToExitFullScreen:),
@@ -806,6 +843,16 @@ struct MacWindowState {
     // windows draw their own titlebar and move the window via `start_window_move`.
     app_owns_titlebar_drag: bool,
     fullscreen_restore_bounds: Bounds<Pixels>,
+    /// Monocode: AppKit frame saved before entering native fullscreen so the
+    /// custom exit animation can restore the window to its exact size and
+    /// position (including across multiple displays).
+    fullscreen_restore_frame: Option<NSRect>,
+    /// Monocode: content size AppKit proposed via
+    /// `window:willUseFullScreenContentSize:` for the custom enter animation.
+    fullscreen_target_size: Option<NSSize>,
+    /// Monocode: true while a custom native fullscreen animation is running, so
+    /// occlusion notifications do not stop the display link mid-animation.
+    in_fullscreen_transition: bool,
     is_exiting_fullscreen: bool,
     /// Monocode: native fullscreen transitions report the window occluded while
     /// the new size is drawn, so those frames go unshown and the old picture
@@ -951,7 +998,7 @@ impl MacWindowState {
     // something resized it. A window already subscribed on its screen is left
     // alone instead of churning the shared display link.
     fn start_display_link(&mut self) {
-        if !self.is_occlusion_visible() {
+        if !should_keep_frames_running(self.is_occlusion_visible(), self.in_fullscreen_transition) {
             return;
         }
         self.subscribe_frames();
@@ -1453,6 +1500,9 @@ impl MacWindow {
                 first_mouse: false,
                 app_owns_titlebar_drag,
                 fullscreen_restore_bounds: Bounds::default(),
+                fullscreen_restore_frame: None,
+                fullscreen_target_size: None,
+                in_fullscreen_transition: false,
                 is_exiting_fullscreen: false,
                 present_after_transition: false,
                 simple_fullscreen_state: None,
@@ -3415,7 +3465,7 @@ extern "C" fn window_did_change_occlusion_state(this: &Object, _: Sel, _: id) {
         {
             lock.move_traffic_light();
             lock.start_display_link();
-        } else {
+        } else if !should_keep_frames_running(false, lock.in_fullscreen_transition) {
             lock.stop_display_link();
         }
     }
@@ -3430,10 +3480,124 @@ extern "C" fn window_did_resize(this: &Object, _: Sel, _: id) {
     window_state.as_ref().lock().move_traffic_light();
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NSEdgeInsets {
+    top: f64,
+    left: f64,
+    bottom: f64,
+    right: f64,
+}
+
+unsafe impl objc::Encode for NSEdgeInsets {
+    fn encode() -> objc::Encoding {
+        // SAFETY: Matches AppKit's `NSEdgeInsets` struct of four `CGFloat` (`f64`) fields on 64-bit macOS.
+        unsafe { objc::Encoding::from_str("{NSEdgeInsets=dddd}") }
+    }
+}
+
+/// Monocode: during a custom native fullscreen animation, AppKit may report the
+/// window occluded while it animates live across Spaces; keep the display link
+/// running until the transition finishes.
+fn should_keep_frames_running(occlusion_visible: bool, in_fullscreen_transition: bool) -> bool {
+    occlusion_visible || in_fullscreen_transition
+}
+
+fn rects_intersect(a: NSRect, b: NSRect) -> bool {
+    a.origin.x < b.origin.x + b.size.width
+        && a.origin.x + a.size.width > b.origin.x
+        && a.origin.y < b.origin.y + b.size.height
+        && a.origin.y + a.size.height > b.origin.y
+}
+
+/// Monocode: computes the target AppKit window frame for a custom native
+/// fullscreen entry, honoring AppKit's proposed fullscreen content size (which
+/// accounts for the menu bar and camera notch) when provided.
+fn fullscreen_enter_target_frame(
+    screen_frame: NSRect,
+    proposed_content_size: Option<NSSize>,
+    safe_top_inset: f64,
+) -> NSRect {
+    let size = match proposed_content_size {
+        Some(size) if size.width > 0.0 && size.height > 0.0 => size,
+        _ => NSSize::new(
+            screen_frame.size.width,
+            (screen_frame.size.height - safe_top_inset).max(1.0),
+        ),
+    };
+    let origin_x = screen_frame.origin.x + ((screen_frame.size.width - size.width) / 2.0).max(0.0);
+    NSRect::new(NSPoint::new(origin_x, screen_frame.origin.y), size)
+}
+
+unsafe fn frame_is_on_any_screen(frame: NSRect) -> bool {
+    unsafe {
+        let screens = NSScreen::screens(nil);
+        let count = NSArray::count(screens);
+        for i in 0..count {
+            let screen = NSArray::objectAtIndex(screens, i);
+            if rects_intersect(frame, NSScreen::frame(screen)) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+unsafe fn screen_safe_top_inset(screen: id) -> f64 {
+    if screen.is_null() {
+        return 0.0;
+    }
+    unsafe {
+        let responds: BOOL = msg_send![screen, respondsToSelector: sel!(safeAreaInsets)];
+        if responds == YES {
+            let insets: NSEdgeInsets = msg_send![screen, safeAreaInsets];
+            let safe_top = insets.top.max(0.0);
+            if safe_top > 0.0 {
+                let frame = NSScreen::frame(screen);
+                let visible = NSScreen::visibleFrame(screen);
+                let top_bar = ((frame.origin.y + frame.size.height)
+                    - (visible.origin.y + visible.size.height))
+                    .max(0.0);
+                safe_top.max(top_bar)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        }
+    }
+}
+
+unsafe fn animate_window_frame(window: id, target_frame: NSRect, duration: f64) {
+    // SAFETY: Caller runs on the AppKit main thread inside a window delegate
+    // callback with a live `NSWindow` and finite non-negative `duration`.
+    unsafe {
+        let ctx_class = class!(NSAnimationContext);
+        let _: () = msg_send![ctx_class, beginGrouping];
+        let ctx: id = msg_send![ctx_class, currentContext];
+        let _: () = msg_send![ctx, setDuration: duration.max(0.0)];
+        let animator: id = msg_send![window, animator];
+        let _: () = msg_send![animator, setFrame: target_frame display: YES];
+        let _: () = msg_send![ctx_class, endGrouping];
+    }
+}
+
+fn finish_fullscreen_transition(lock: &mut MacWindowState) {
+    lock.in_fullscreen_transition = false;
+    lock.fullscreen_target_size = None;
+    lock.renderer.set_presents_with_transaction(false);
+    if !lock.is_occlusion_visible() {
+        lock.stop_display_link();
+    }
+}
+
 extern "C" fn window_will_enter_fullscreen(this: &Object, _: Sel, _: id) {
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.as_ref().lock();
+    let frame = unsafe { NSWindow::frame(lock.native_window) };
     lock.fullscreen_restore_bounds = lock.bounds();
+    lock.fullscreen_restore_frame = Some(frame);
+    lock.fullscreen_target_size = None;
     lock.is_exiting_fullscreen = false;
     lock.pre_fullscreen_traffic_light_frames = lock.traffic_light_frames;
     lock.restore_traffic_light();
@@ -3447,11 +3611,93 @@ extern "C" fn window_will_enter_fullscreen(this: &Object, _: Sel, _: id) {
     }
 }
 
+extern "C" fn window_will_use_fullscreen_content_size(
+    this: &Object,
+    _: Sel,
+    _: id,
+    proposed_size: NSSize,
+) -> NSSize {
+    let window_state = unsafe { get_window_state(this) };
+    window_state.as_ref().lock().fullscreen_target_size = Some(proposed_size);
+    proposed_size
+}
+
+extern "C" fn custom_windows_to_enter_fullscreen(this: &Object, sel: Sel, window: id) -> id {
+    custom_windows_to_enter_fullscreen_on_screen(this, sel, window, nil)
+}
+
+extern "C" fn custom_windows_to_enter_fullscreen_on_screen(
+    this: &Object,
+    _: Sel,
+    window: id,
+    _screen: id,
+) -> id {
+    // SAFETY: Registered only on GPUI window classes with initialized WINDOW_STATE_IVAR.
+    let window_state = unsafe { get_window_state(this) };
+    let mut lock = window_state.as_ref().lock();
+    if lock.has_native_tab_siblings() {
+        return nil;
+    }
+    if lock.fullscreen_restore_frame.is_none() {
+        lock.fullscreen_restore_frame = Some(unsafe { NSWindow::frame(lock.native_window) });
+    }
+    lock.in_fullscreen_transition = true;
+    unsafe { NSArray::arrayWithObject(nil, window) }
+}
+
+extern "C" fn window_start_custom_animation_to_enter_fullscreen(
+    this: &Object,
+    sel: Sel,
+    window: id,
+    duration: f64,
+) {
+    window_start_custom_animation_to_enter_fullscreen_on_screen(this, sel, window, nil, duration);
+}
+
+extern "C" fn window_start_custom_animation_to_enter_fullscreen_on_screen(
+    this: &Object,
+    _: Sel,
+    window: id,
+    screen: id,
+    duration: f64,
+) {
+    // SAFETY: Registered only on GPUI window classes with initialized WINDOW_STATE_IVAR.
+    let window_state = unsafe { get_window_state(this) };
+    let target_frame = {
+        let mut lock = window_state.as_ref().lock();
+        lock.renderer.set_presents_with_transaction(true);
+        lock.start_display_link();
+        let target_screen = if !screen.is_null() {
+            screen
+        } else {
+            unsafe { window.screen() }
+        };
+        let screen_frame = if target_screen.is_null() {
+            unsafe { NSWindow::frame(window) }
+        } else {
+            unsafe { NSScreen::frame(target_screen) }
+        };
+        let safe_top = unsafe { screen_safe_top_inset(target_screen) };
+        fullscreen_enter_target_frame(screen_frame, lock.fullscreen_target_size, safe_top)
+    };
+    unsafe { animate_window_frame(window, target_frame, duration) };
+}
+
+extern "C" fn window_did_fail_to_enter_fullscreen(this: &Object, _: Sel, _: id) {
+    // SAFETY: Registered only on GPUI window classes with initialized WINDOW_STATE_IVAR.
+    let window_state = unsafe { get_window_state(this) };
+    let mut lock = window_state.as_ref().lock();
+    finish_fullscreen_transition(&mut lock);
+    lock.fullscreen_restore_frame = None;
+}
+
 extern "C" fn window_did_enter_fullscreen(this: &Object, _: Sel, _: id) {
     // SAFETY: This method is registered only on GPUI window classes, which initialize
     // WINDOW_STATE_IVAR with an Arc<Mutex<MacWindowState>> during window creation.
     let window_state = unsafe { get_window_state(this) };
-    window_state.as_ref().lock().present_after_transition = true;
+    let mut lock = window_state.as_ref().lock();
+    finish_fullscreen_transition(&mut lock);
+    lock.present_after_transition = true;
 }
 
 extern "C" fn window_will_exit_fullscreen(this: &Object, _: Sel, _: id) {
@@ -3470,10 +3716,74 @@ extern "C" fn window_will_exit_fullscreen(this: &Object, _: Sel, _: id) {
     lock.move_traffic_light();
 }
 
+extern "C" fn custom_windows_to_exit_fullscreen(this: &Object, _: Sel, window: id) -> id {
+    // SAFETY: Registered only on GPUI window classes with initialized WINDOW_STATE_IVAR.
+    let window_state = unsafe { get_window_state(this) };
+    let mut lock = window_state.as_ref().lock();
+    if lock.has_native_tab_siblings() {
+        return nil;
+    }
+    let Some(restore_frame) = lock.fullscreen_restore_frame else {
+        return nil;
+    };
+    if !unsafe { frame_is_on_any_screen(restore_frame) } {
+        return nil;
+    }
+    lock.in_fullscreen_transition = true;
+    unsafe { NSArray::arrayWithObject(nil, window) }
+}
+
+extern "C" fn window_start_custom_animation_to_exit_fullscreen(
+    this: &Object,
+    _: Sel,
+    window: id,
+    duration: f64,
+) {
+    // SAFETY: Registered only on GPUI window classes with initialized WINDOW_STATE_IVAR.
+    let window_state = unsafe { get_window_state(this) };
+    let (target_frame, start_frame, blur_view, native_view) = {
+        let mut lock = window_state.as_ref().lock();
+        lock.renderer.set_presents_with_transaction(true);
+        lock.start_display_link();
+        let start_frame = unsafe { NSWindow::frame(window) };
+        let Some(restore_frame) = lock.fullscreen_restore_frame else {
+            return;
+        };
+        (
+            restore_frame,
+            start_frame,
+            lock.blurred_view,
+            lock.native_view.as_ptr() as id,
+        )
+    };
+    // Monocode: clear `NSFullScreenWindowMask` before shrinking back to the
+    // windowed frame so AppKit re-enables behind-window backdrop blur
+    // (`BlurredView`) for the entire exit animation instead of showing the
+    // plain desktop behind the translucent window until `windowDidExitFullScreen:`.
+    unsafe {
+        let style_mask = window.styleMask();
+        if style_mask.contains(NSWindowStyleMask::NSFullScreenWindowMask) {
+            window.setStyleMask_(style_mask & !NSWindowStyleMask::NSFullScreenWindowMask);
+            window.setFrame_display_(start_frame, NO);
+            window.makeFirstResponder_(native_view);
+        }
+        if let Some(blur_view) = blur_view {
+            NSVisualEffectView::setBlendingMode_(
+                blur_view,
+                NSVisualEffectBlendingMode::BehindWindow,
+            );
+            NSVisualEffectView::setState_(blur_view, NSVisualEffectState::Active);
+            let _: () = msg_send![blur_view, setNeedsDisplay: YES];
+        }
+    }
+    unsafe { animate_window_frame(window, target_frame, duration) };
+}
+
 extern "C" fn window_did_fail_to_exit_fullscreen(this: &Object, _: Sel, _: id) {
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.as_ref().lock();
     lock.is_exiting_fullscreen = false;
+    finish_fullscreen_transition(&mut lock);
     lock.restore_traffic_light();
 }
 
@@ -3483,6 +3793,8 @@ extern "C" fn window_did_exit_fullscreen(this: &Object, _: Sel, _: id) {
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.as_ref().lock();
     lock.is_exiting_fullscreen = false;
+    finish_fullscreen_transition(&mut lock);
+    lock.fullscreen_restore_frame = None;
     lock.present_after_transition = true;
     // Moving the buttons during the transition captures their fullscreen frames.
     // Keep using the native windowed frames when restoring them on the next entry.
@@ -3781,7 +4093,11 @@ extern "C" fn display_layer(this: &Object, _: Sel, _: id) {
         let mut lock = window_state.lock();
         lock.request_frame_callback = Some(callback);
         lock.frame_demand.answer(raised);
-        lock.renderer.set_presents_with_transaction(false);
+        let in_fs = lock.in_fullscreen_transition;
+        if in_fs {
+            lock.frame_ticks.tick();
+        }
+        lock.renderer.set_presents_with_transaction(in_fs);
         lock.last_native_draw = Some(Instant::now());
         lock.start_display_link();
     }
@@ -3835,6 +4151,14 @@ extern "C" fn step(view: *mut c_void) {
         let visible = lock.is_occlusion_visible();
         let require_presentation =
             take_present_after_transition(&mut lock.present_after_transition, visible);
+        if require_presentation {
+            // Monocode: right after a native fullscreen Space transition, an
+            // asynchronous Metal present can sit unshown in the swap queue until
+            // another frame replaces it. Commit this single post-transition
+            // presentation in a Core Animation transaction so it reaches the
+            // screen immediately, then restore async presentation.
+            lock.renderer.set_presents_with_transaction(true);
+        }
         let raised = lock.frame_demand.raised();
         drop(lock);
         let started = Instant::now();
@@ -3846,6 +4170,10 @@ extern "C" fn step(view: *mut c_void) {
         });
         log_slow_main("drawing a frame", started);
         let mut lock = window_state.lock();
+        if require_presentation {
+            let in_fs = lock.in_fullscreen_transition;
+            lock.renderer.set_presents_with_transaction(in_fs);
+        }
         lock.request_frame_callback = Some(callback);
         lock.frame_demand.answer(raised);
     }
@@ -4671,5 +4999,40 @@ mod tests {
 
         assert!(!take_present_after_transition(&mut pending, true));
         assert!(!pending);
+    }
+
+    #[test]
+    fn frames_keep_running_only_when_visible_or_in_fullscreen_transition() {
+        assert!(!should_keep_frames_running(false, false));
+        assert!(should_keep_frames_running(true, false));
+        assert!(should_keep_frames_running(false, true));
+        assert!(should_keep_frames_running(true, true));
+    }
+
+    #[test]
+    fn fullscreen_enter_target_frame_prefers_proposed_size_and_falls_back_to_safe_area() {
+        let screen = NSRect::new(NSPoint::new(100.0, 20.0), NSSize::new(1512.0, 982.0));
+
+        let with_proposed =
+            fullscreen_enter_target_frame(screen, Some(NSSize::new(1512.0, 949.0)), 33.0);
+        assert_eq!(with_proposed.origin.x, 100.0);
+        assert_eq!(with_proposed.origin.y, 20.0);
+        assert_eq!(with_proposed.size.width, 1512.0);
+        assert_eq!(with_proposed.size.height, 949.0);
+
+        let fallback = fullscreen_enter_target_frame(screen, None, 33.0);
+        assert_eq!(fallback.origin.x, 100.0);
+        assert_eq!(fallback.origin.y, 20.0);
+        assert_eq!(fallback.size.width, 1512.0);
+        assert_eq!(fallback.size.height, 949.0);
+    }
+
+    #[test]
+    fn rects_intersect_detects_overlap() {
+        let screen = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1512.0, 982.0));
+        let on_screen = NSRect::new(NSPoint::new(100.0, 100.0), NSSize::new(800.0, 600.0));
+        let off_screen = NSRect::new(NSPoint::new(2000.0, 100.0), NSSize::new(800.0, 600.0));
+        assert!(rects_intersect(on_screen, screen));
+        assert!(!rects_intersect(off_screen, screen));
     }
 }
