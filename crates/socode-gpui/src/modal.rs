@@ -558,4 +558,193 @@ mod tests {
         visual.run_until_parked();
         assert_eq!(answer.try_recv(), Ok(Some(0)));
     }
+
+    const LONG_ACTIONS: [&str; 3] = ["Open in SOCode", "Use Default Browser", "Cancel"];
+
+    fn assert_inside(button: gpui::Bounds<gpui::Pixels>, body: gpui::Bounds<gpui::Pixels>) {
+        assert!(
+            button.left() >= body.left() && button.right() <= body.right(),
+            "button {button:?} overflows content area horizontally {body:?}"
+        );
+        assert!(
+            button.top() >= body.top() && button.bottom() <= body.bottom(),
+            "button {button:?} overflows content area vertically {body:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn long_prompt_buttons_stack_inside_the_card_content_area(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_prompt_builder(prompt_builder));
+        let window = cx.add_window(|_, _| gpui::Empty);
+        let _answer = window
+            .update(cx, |_, window, cx| {
+                window.prompt(
+                    PromptLevel::Info,
+                    "Open web links in SOCode?",
+                    None,
+                    &LONG_ACTIONS,
+                    cx,
+                )
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+
+        let body = visual.debug_bounds("prompt-body").unwrap();
+        let open = visual.debug_bounds("prompt-action-0").unwrap();
+        let browser = visual.debug_bounds("prompt-action-1").unwrap();
+        let cancel = visual.debug_bounds("prompt-action-2").unwrap();
+
+        assert_eq!(body.size.width, px(CARD_CONTENT_WIDTH));
+        for button in [open, browser, cancel] {
+            assert_inside(button, body);
+            assert_eq!(button.left(), body.left());
+            assert_eq!(button.size.width, body.size.width);
+        }
+        assert!(open.top() < browser.top());
+        assert!(browser.top() < cancel.top());
+        assert_eq!(browser.top() - open.bottom(), px(ACTION_GAP));
+        assert_eq!(cancel.top() - browser.bottom(), px(ACTION_GAP));
+    }
+
+    #[gpui::test]
+    fn short_prompt_buttons_stay_in_one_row_inside_the_card(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_prompt_builder(prompt_builder));
+        let window = cx.add_window(|_, _| gpui::Empty);
+        let _answer = window
+            .update(cx, |_, window, cx| {
+                window.prompt(PromptLevel::Info, "Continue?", None, &["OK", "Cancel"], cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+
+        let body = visual.debug_bounds("prompt-body").unwrap();
+        let ok = visual.debug_bounds("prompt-action-0").unwrap();
+        let cancel = visual.debug_bounds("prompt-action-1").unwrap();
+
+        assert_inside(ok, body);
+        assert_inside(cancel, body);
+        assert_eq!(ok.top(), cancel.top());
+        assert!(cancel.right() < ok.left());
+        assert_eq!(ok.left() - cancel.right(), px(ACTION_GAP));
+    }
+
+    #[gpui::test]
+    fn stacked_prompt_answers_match_keys_and_button_clicks(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_prompt_builder(prompt_builder));
+        let window = cx.add_window(|_, _| gpui::Empty);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+
+        let mut answer = window
+            .update(visual, |_, window, cx| {
+                window.prompt(
+                    PromptLevel::Info,
+                    "Open web links in SOCode?",
+                    None,
+                    &LONG_ACTIONS,
+                    cx,
+                )
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.simulate_keystrokes("enter");
+        visual.run_until_parked();
+        assert_eq!(answer.try_recv(), Ok(Some(0)));
+
+        let mut answer = window
+            .update(visual, |_, window, cx| {
+                window.prompt(
+                    PromptLevel::Info,
+                    "Open web links in SOCode?",
+                    None,
+                    &LONG_ACTIONS,
+                    cx,
+                )
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.simulate_keystrokes("escape");
+        visual.run_until_parked();
+        assert_eq!(answer.try_recv(), Ok(Some(2)));
+
+        for (ix, selector) in ["prompt-action-0", "prompt-action-1", "prompt-action-2"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut answer = window
+                .update(visual, |_, window, cx| {
+                    window.prompt(
+                        PromptLevel::Info,
+                        "Open web links in SOCode?",
+                        None,
+                        &LONG_ACTIONS,
+                        cx,
+                    )
+                })
+                .unwrap();
+            visual.run_until_parked();
+            visual.refresh().unwrap();
+            let bounds = visual.debug_bounds(selector).unwrap();
+            visual.simulate_click(bounds.center(), Default::default());
+            visual.run_until_parked();
+            assert_eq!(answer.try_recv(), Ok(Some(ix)));
+        }
+    }
+
+    #[gpui::test]
+    fn oversized_prompt_label_stays_inside_the_card_content_area(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_prompt_builder(prompt_builder));
+        let window = cx.add_window(|_, _| gpui::Empty);
+        let long =
+            "A button label that is far longer than the three hundred and sixty point modal card";
+        let untruncated = window
+            .update(cx, |_, window, _| {
+                let style = window.text_style();
+                let mut font = style.font();
+                font.weight = FontWeight::MEDIUM;
+                let run = TextRun {
+                    len: long.len(),
+                    font,
+                    color: style.color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                window
+                    .text_system()
+                    .shape_line(
+                        long.into(),
+                        px(BUTTON_TEXT_SIZE),
+                        std::slice::from_ref(&run),
+                        None,
+                    )
+                    .width()
+            })
+            .unwrap();
+        let _answer = window
+            .update(cx, |_, window, cx| {
+                window.prompt(PromptLevel::Info, "Confirm?", None, &[long], cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+
+        let body = visual.debug_bounds("prompt-body").unwrap();
+        let button = visual.debug_bounds("prompt-action-0").unwrap();
+        let label = visual.debug_bounds("prompt-action-0-label").unwrap();
+        assert!(untruncated > body.size.width);
+        assert_eq!(body.size.width, px(CARD_CONTENT_WIDTH));
+        assert_inside(button, body);
+        assert_eq!(button.size.width, body.size.width);
+        assert_inside(label, button);
+        assert_eq!(
+            label.size.width,
+            button.size.width - px(2. * BUTTON_PADDING_X)
+        );
+        assert!(label.size.width < untruncated);
+    }
 }
