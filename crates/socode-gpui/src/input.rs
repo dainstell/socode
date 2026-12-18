@@ -2579,6 +2579,27 @@ mod native_input_tests {
             .unwrap();
     }
     #[gpui::test]
+    fn bounded_textarea_select_start_keeps_scroll_at_top(cx: &mut TestAppContext) {
+        let window = field(cx, false);
+        window
+            .update(cx, |input, _, cx| {
+                input.height = 60.;
+                input.min_height = 60.;
+                input.max_height = 60.;
+                input.set_text("Read each line of these instructions.\n".repeat(30), cx);
+                input.select_range(0..0, cx);
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        window
+            .update(visual, |input, _, _| {
+                assert_eq!(input.scroll_y, px(0.));
+                assert_eq!(input.selection, 0..0);
+            })
+            .unwrap();
+    }
+    #[gpui::test]
     fn field_limits_and_disabled_editing_preserve_text(cx: &mut TestAppContext) {
         let window = field(cx, true);
         window

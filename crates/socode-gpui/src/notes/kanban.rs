@@ -425,7 +425,7 @@ impl KanbanBoard {
         self.changed(cx);
     }
 
-    fn open_dialog(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_dialog(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(task) = self.board.task(&id).cloned() else {
             return;
         };
@@ -439,11 +439,19 @@ impl KanbanBoard {
         self.dialog_taken.update(cx, |input, cx| {
             input.set_text(kanban::hhmm(task.taken_min), cx)
         });
-        self.dialog_notes
-            .update(cx, |input, cx| input.set_text(task.notes.clone(), cx));
+        self.dialog_notes.update(cx, |input, cx| {
+            input.set_text(task.notes.clone(), cx);
+            // Put the caret at the start so long notes open at their first line.
+            input.select_range(0..0, cx);
+        });
         self.dialog = Some(id);
         window.focus(&self.dialog_title.focus_handle(cx), cx);
         cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(super) fn dialog_fields(&self) -> (&Entity<Input>, &Entity<Input>) {
+        (&self.dialog_title, &self.dialog_notes)
     }
 
     fn save_dialog(&mut self, cx: &mut Context<Self>) {

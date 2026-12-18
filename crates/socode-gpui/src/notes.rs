@@ -3058,6 +3058,89 @@ mod tests {
     }
 
     #[gpui::test]
+    fn task_dialog_opens_long_notes_at_the_top(cx: &mut TestAppContext) {
+        use socode_core::kanban::Column;
+        let (window, mut visual) = new_board(cx);
+        let visual = &mut visual;
+        let title = "Review prompt";
+        let long_notes = format!(
+            "# Fix: kanban dialog notes\n{}",
+            "Line of task notes.\n".repeat(40)
+        );
+        let task_id = window
+            .update(visual, |notes, _, cx| {
+                notes.kanban.update(cx, |board, cx| {
+                    let mut next = Board::default();
+                    let id = next.add(title, 30, Column::Backlog, 1);
+                    next.update(&id, None, Some(&long_notes), None, None);
+                    board.load(&next.to_json(), cx);
+                    id
+                })
+            })
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .update(visual, |notes, window, cx| {
+                notes.kanban.update(cx, |board, cx| {
+                    board.open_dialog(task_id.clone(), window, cx)
+                });
+            })
+            .unwrap();
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("kanban-task-dialog").is_some());
+        let top_anchor = window
+            .update(visual, |notes, window, cx| {
+                let board = notes.kanban.read(cx);
+                let (dialog_title, dialog_notes) = board.dialog_fields();
+                assert!(dialog_title.focus_handle(cx).is_focused(window));
+                assert_eq!(
+                    dialog_title.read(cx).selection_range(),
+                    title.len()..title.len()
+                );
+                assert_eq!(dialog_notes.read(cx).selection_range(), 0..0);
+                dialog_notes.read(cx).cursor_anchor().expect("notes caret")
+            })
+            .unwrap();
+        // Moving the caret to the end scrolls the field down, proving the notes overflow.
+        let end = long_notes.len();
+        window
+            .update(visual, |notes, _, cx| {
+                let (_, dialog_notes) = notes.kanban.read(cx).dialog_fields();
+                let dialog_notes = dialog_notes.clone();
+                dialog_notes.update(cx, |input, cx| input.select_range(end..end, cx));
+            })
+            .unwrap();
+        visual.run_until_parked();
+        let bottom_anchor = window
+            .update(visual, |notes, _, cx| {
+                let (_, dialog_notes) = notes.kanban.read(cx).dialog_fields();
+                dialog_notes.read(cx).cursor_anchor().expect("notes caret")
+            })
+            .unwrap();
+        assert!(
+            bottom_anchor.origin.y - top_anchor.origin.y > px(200.),
+            "caret at end should sit near the bottom of the field: top={top_anchor:?}, bottom={bottom_anchor:?}"
+        );
+        // Reopening the dialog starts at the top again.
+        window
+            .update(visual, |notes, window, cx| {
+                notes.kanban.update(cx, |board, cx| {
+                    board.open_dialog(task_id.clone(), window, cx)
+                });
+            })
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .update(visual, |notes, _, cx| {
+                let (_, dialog_notes) = notes.kanban.read(cx).dialog_fields();
+                assert_eq!(dialog_notes.read(cx).selection_range(), 0..0);
+                let reopened = dialog_notes.read(cx).cursor_anchor().expect("notes caret");
+                assert_eq!(reopened.origin.y, top_anchor.origin.y);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
     fn an_old_monday_note_opens_sprint_mode_and_the_type_is_gone(cx: &mut TestAppContext) {
         let (window, mut visual) = new_board(cx);
         let visual = &mut visual;
