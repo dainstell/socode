@@ -452,6 +452,10 @@ unsafe fn build_window_class(name: &'static str, superclass: &Class) -> *const C
             window_will_enter_fullscreen as extern "C" fn(&Object, Sel, id),
         );
         decl.add_method(
+            sel!(windowDidEnterFullScreen:),
+            window_did_enter_fullscreen as extern "C" fn(&Object, Sel, id),
+        );
+        decl.add_method(
             sel!(windowWillExitFullScreen:),
             window_will_exit_fullscreen as extern "C" fn(&Object, Sel, id),
         );
@@ -803,6 +807,11 @@ struct MacWindowState {
     app_owns_titlebar_drag: bool,
     fullscreen_restore_bounds: Bounds<Pixels>,
     is_exiting_fullscreen: bool,
+    /// Monocode: native fullscreen transitions report the window occluded while
+    /// the new size is drawn, so those frames go unshown and the old picture
+    /// stays on screen after the animation ends. Set when a transition finishes
+    /// so the next visible display-link frame presents the last scene again.
+    present_after_transition: bool,
     simple_fullscreen_state: Option<SimpleFullscreenState>,
     move_tab_to_new_window_callback: Option<Box<dyn FnMut()>>,
     merge_all_windows_callback: Option<Box<dyn FnMut()>>,
@@ -1445,6 +1454,7 @@ impl MacWindow {
                 app_owns_titlebar_drag,
                 fullscreen_restore_bounds: Bounds::default(),
                 is_exiting_fullscreen: false,
+                present_after_transition: false,
                 simple_fullscreen_state: None,
                 move_tab_to_new_window_callback: None,
                 merge_all_windows_callback: None,
@@ -3437,6 +3447,13 @@ extern "C" fn window_will_enter_fullscreen(this: &Object, _: Sel, _: id) {
     }
 }
 
+extern "C" fn window_did_enter_fullscreen(this: &Object, _: Sel, _: id) {
+    // SAFETY: This method is registered only on GPUI window classes, which initialize
+    // WINDOW_STATE_IVAR with an Arc<Mutex<MacWindowState>> during window creation.
+    let window_state = unsafe { get_window_state(this) };
+    window_state.as_ref().lock().present_after_transition = true;
+}
+
 extern "C" fn window_will_exit_fullscreen(this: &Object, _: Sel, _: id) {
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.as_ref().lock();
@@ -3466,6 +3483,7 @@ extern "C" fn window_did_exit_fullscreen(this: &Object, _: Sel, _: id) {
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.as_ref().lock();
     lock.is_exiting_fullscreen = false;
+    lock.present_after_transition = true;
     // Moving the buttons during the transition captures their fullscreen frames.
     // Keep using the native windowed frames when restoring them on the next entry.
     lock.traffic_light_frames = lock.pre_fullscreen_traffic_light_frames.take();
@@ -3769,6 +3787,18 @@ extern "C" fn display_layer(this: &Object, _: Sel, _: id) {
     }
 }
 
+/// Monocode: consumes a pending post-transition presentation only once the
+/// window is occlusion-visible; a frame presented while still occluded would be
+/// skipped by the compositor like the frames drawn during the animation.
+fn take_present_after_transition(pending: &mut bool, occlusion_visible: bool) -> bool {
+    if *pending && occlusion_visible {
+        *pending = false;
+        true
+    } else {
+        false
+    }
+}
+
 extern "C" fn step(view: *mut c_void) {
     let view = view as id;
     let window_state = unsafe { get_window_state(&*view) };
@@ -3802,10 +3832,14 @@ extern "C" fn step(view: *mut c_void) {
                 (None, FrameRequestSource::NativeCallback),
                 |(at, source)| (Some(at), source),
             );
+        let visible = lock.is_occlusion_visible();
+        let require_presentation =
+            take_present_after_transition(&mut lock.present_after_transition, visible);
         let raised = lock.frame_demand.raised();
         drop(lock);
         let started = Instant::now();
         callback(RequestFrameOptions {
+            require_presentation,
             signal_at,
             signal_source,
             ..Default::default()
@@ -4619,5 +4653,23 @@ mod tests {
 
         demand.answer(demand.raised());
         assert!(demand.is_answered(demand.raised()));
+    }
+
+    #[test]
+    fn present_after_transition_waits_for_visibility_and_fires_once() {
+        let mut pending = false;
+        assert!(!take_present_after_transition(&mut pending, false));
+        assert!(!take_present_after_transition(&mut pending, true));
+        assert!(!pending);
+
+        pending = true;
+        assert!(!take_present_after_transition(&mut pending, false));
+        assert!(pending);
+
+        assert!(take_present_after_transition(&mut pending, true));
+        assert!(!pending);
+
+        assert!(!take_present_after_transition(&mut pending, true));
+        assert!(!pending);
     }
 }
