@@ -90,6 +90,8 @@ pub(crate) struct Notes {
     list_width: f32,
     resize: Option<(f32, f32)>,
     hovered: Option<String>,
+    renaming: Option<String>,
+    rename: Entity<Input>,
     confirm_delete: Option<String>,
     blurs_bound: bool,
     _subscriptions: Vec<Subscription>,
@@ -129,6 +131,12 @@ impl Notes {
             cx.new(|cx| Input::field("Find project", "Find project…", content(0.4), cx));
         let language_query =
             cx.new(|cx| Input::field("Filter languages", "Filter languages…", content(0.4), cx));
+        let rename = cx.new(|cx| {
+            let mut input = Input::field("Rename note", "Untitled", content(0.35), cx);
+            input.set_font_size(13.);
+            input.set_max_chars(notes::MAX_TITLE);
+            input
+        });
         let board = cx.new(kanban::KanbanBoard::new);
         let data_dir = (locked(&store).ok())
             .and_then(|store| store.data_dir().map(std::path::Path::to_path_buf));
@@ -151,6 +159,9 @@ impl Notes {
             }),
             cx.subscribe(&tag, |this, _, _: &input::Submitted, cx| this.add_tag(cx)),
             cx.subscribe(&title, |this, _, _: &input::Submitted, cx| this.flush(cx)),
+            cx.subscribe(&rename, |this, _, _: &input::Submitted, cx| {
+                this.commit_rename(cx)
+            }),
             cx.subscribe(&project_query, |_, _, _: &input::Changed, cx| cx.notify()),
             cx.subscribe(&language_query, |_, _, _: &input::Changed, cx| cx.notify()),
             // A board edit becomes the note's body, saved like any typing.
@@ -202,6 +213,8 @@ impl Notes {
             list_width: 280.,
             resize: None,
             hovered: None,
+            renaming: None,
+            rename,
             confirm_delete: None,
             blurs_bound: false,
             _subscriptions: subscriptions,
@@ -417,6 +430,11 @@ impl Notes {
                         {
                             this.confirm_delete = None;
                         }
+                        if let Some(id) = &this.renaming
+                            && !this.notes.iter().any(|note| &note.id == id)
+                        {
+                            this.renaming = None;
+                        }
                         if let Some(id) = &this.hovered
                             && !this.notes.iter().any(|note| &note.id == id)
                         {
@@ -586,9 +604,10 @@ impl Notes {
     }
 
     fn select(&mut self, id: String, cx: &mut Context<Self>) {
-        if self.confirm_delete.as_ref() == Some(&id) {
+        if self.confirm_delete.as_ref() == Some(&id) || self.renaming.as_ref() == Some(&id) {
             return;
         }
+        self.commit_rename(cx);
         let cleared = self.confirm_delete.take().is_some();
         if self.selected.as_ref() != Some(&id) {
             self.flush(cx);
@@ -695,6 +714,7 @@ impl Notes {
     }
 
     fn create(&mut self, language: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_rename(cx);
         self.flush(cx);
         if self.dirty {
             return;
@@ -751,6 +771,9 @@ impl Notes {
                 if self.confirm_delete.as_deref() == Some(id) {
                     self.confirm_delete = None;
                 }
+                if self.renaming.as_deref() == Some(id) {
+                    self.renaming = None;
+                }
                 if self.hovered.as_deref() == Some(id) {
                     self.hovered = None;
                 }
@@ -768,6 +791,103 @@ impl Notes {
                 }
                 self.error = Some(error);
             }
+        }
+        cx.notify();
+    }
+
+    fn start_rename(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_rename(cx);
+        self.confirm_delete = None;
+        let Some(note) = self.notes.iter().find(|note| note.id == id) else {
+            cx.notify();
+            return;
+        };
+        let current = if self.selected.as_deref() == Some(id.as_str()) {
+            let draft = self.title.read(cx).content.to_string();
+            if draft.is_empty() {
+                note.title.clone()
+            } else {
+                draft
+            }
+        } else {
+            note.title.clone()
+        };
+        self.rename.update(cx, |input, cx| {
+            input.set_text(current, cx);
+            let length = input.content.len();
+            input.select_range(0..length, cx);
+        });
+        self.renaming = Some(id);
+        window.focus(&self.rename.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn start_delete(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_rename(cx);
+        if self.rename.focus_handle(cx).is_focused(window) {
+            window.focus(&self.query.focus_handle(cx), cx);
+        }
+        self.confirm_delete = Some(id);
+        cx.notify();
+    }
+
+    fn commit_rename(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.renaming.take() else {
+            return;
+        };
+        let next = self.rename.read(cx).content.trim().to_owned();
+        let Some(note) = self.notes.iter().find(|note| note.id == id).cloned() else {
+            cx.notify();
+            return;
+        };
+        let selected = self.selected.as_deref() == Some(id.as_str());
+        if next.is_empty()
+            || (next == note.title && (!selected || self.title.read(cx).content.trim() == next))
+        {
+            cx.notify();
+            return;
+        }
+        if selected {
+            let previous_title = self.title.read(cx).content.to_string();
+            let was_dirty = self.dirty;
+            self.title.update(cx, |input, cx| input.set_text(next, cx));
+            self.flush(cx);
+            if self.dirty {
+                let reason = self
+                    .error
+                    .take()
+                    .map(|error| {
+                        error
+                            .strip_prefix("Could not save note: ")
+                            .unwrap_or(&error)
+                            .to_owned()
+                    })
+                    .unwrap_or_else(|| "Unknown error".into());
+                self.title
+                    .update(cx, |input, cx| input.set_text(previous_title, cx));
+                if !was_dirty {
+                    self.dirty = false;
+                    self.debounce = None;
+                }
+                self.error = Some(format!("Could not rename note: {reason}"));
+                cx.notify();
+            }
+            return;
+        }
+        let mut upsert = note.upsert(true);
+        upsert.title = next;
+        match locked(&self.store).and_then(|store| store.upsert_note(&upsert)) {
+            Ok(saved) => {
+                self.revision = self.revision.wrapping_add(1);
+                self.notes.retain(|note| note.id != saved.id);
+                self.notes.push(saved);
+                self.notes
+                    .sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
+                if !self.dirty {
+                    self.error = None;
+                }
+            }
+            Err(error) => self.error = Some(format!("Could not rename note: {error}")),
         }
         cx.notify();
     }
@@ -1651,8 +1771,9 @@ impl Notes {
         let id = note.id.clone();
         let active = self.selected.as_ref() == Some(&id);
         let confirming = self.confirm_delete.as_ref() == Some(&id);
+        let renaming = self.renaming.as_ref() == Some(&id);
         let hovered = self.hovered.as_ref() == Some(&id);
-        let show_actions = hovered && !confirming;
+        let show_actions = hovered && !confirming && !renaming;
         let row = div()
             .id(SharedString::from(format!("saved-note-{id}")))
             .debug_selector({
@@ -1778,6 +1899,22 @@ impl Notes {
             .items_center()
             .gap(px(2.))
             .child(
+                icon_button("note-row-rename", "Rename note", "pencil-edit")
+                    .size(px(22.))
+                    .debug_selector({
+                        let id = id.clone();
+                        move || format!("note-row-rename-{id}")
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener({
+                        let id = id.clone();
+                        move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.start_rename(id.clone(), window, cx);
+                        }
+                    })),
+            )
+            .child(
                 icon_button("note-row-delete", "Delete note", "trash")
                     .size(px(22.))
                     .debug_selector({
@@ -1787,10 +1924,9 @@ impl Notes {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener({
                         let id = id.clone();
-                        move |this, _, _, cx| {
+                        move |this, _, window, cx| {
                             cx.stop_propagation();
-                            this.confirm_delete = Some(id.clone());
-                            cx.notify();
+                            this.start_delete(id.clone(), window, cx);
                         }
                     })),
             );
@@ -1847,7 +1983,26 @@ impl Notes {
                     )
                     .into_any_element()
                 })
-                .child(
+                .child(if renaming {
+                    div()
+                        .id("note-row-rename-field")
+                        .debug_selector({
+                            let id = id.clone();
+                            move || format!("note-row-rename-field-{id}")
+                        })
+                        .flex_1()
+                        .min_w_0()
+                        .px_1()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(content(0.2))
+                        .bg(content(0.05))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(content(1.))
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(self.rename.clone())
+                        .into_any_element()
+                } else {
                     div()
                         .flex_1()
                         .min_w_0()
@@ -1855,8 +2010,9 @@ impl Notes {
                         .text_size(px(13.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(content(1.))
-                        .child(note.title.clone()),
-                ),
+                        .child(note.title.clone())
+                        .into_any_element()
+                }),
         )
         .when(!preview.is_empty(), |d| {
             d.child(
@@ -1916,6 +2072,11 @@ impl gpui::Render for Notes {
                 &self.tag.focus_handle(cx),
                 window,
                 |this, _, cx| this.add_tag(cx),
+            ));
+            self._subscriptions.push(cx.on_blur(
+                &self.rename.focus_handle(cx),
+                window,
+                |this, _, cx| this.commit_rename(cx),
             ));
         }
         if !cx.has_active_drag() {
@@ -2006,6 +2167,14 @@ impl gpui::Render for Notes {
                     } else if let Some(language) = notes::matching_languages(&query).first() {
                         this.pick_language(language.id, window, cx);
                     }
+                    cx.stop_propagation();
+                } else if key == "enter"
+                    && this.renaming.is_some()
+                    && this.rename.focus_handle(cx).is_focused(window)
+                    && !this.rename.read(cx).is_composing()
+                {
+                    this.commit_rename(cx);
+                    window.focus(&this.query.focus_handle(cx), cx);
                     cx.stop_propagation();
                 } else if key == "enter"
                     && this.title.focus_handle(cx).is_focused(window)
@@ -2902,6 +3071,246 @@ mod tests {
             .update(visual, |notes, _, _| {
                 assert_eq!(notes.selected_note(), Some(regular.as_str()));
                 assert!(opened.lock().unwrap().is_empty());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn renaming_an_unselected_note_saves_it_and_keeps_selection_and_unsaved_edits(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, mut visual, ids) = seed_notes(
+            cx,
+            &[
+                ("Open note", "Initial body"),
+                ("Meeting notes", "Agenda items"),
+            ],
+        );
+        let visual = &mut visual;
+        let (open_id, meeting_id) = (ids[0].clone(), ids[1].clone());
+        window
+            .update(visual, |notes, _, cx| {
+                notes.select(open_id.clone(), cx);
+                notes.body.update(cx, |input, cx| {
+                    input.set_text("Unsaved body edit".into(), cx)
+                });
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        assert!(
+            visual
+                .debug_bounds(Box::leak(
+                    format!("note-row-rename-{meeting_id}").into_boxed_str()
+                ))
+                .is_none(),
+            "rename button is hidden until hovered"
+        );
+        hover(visual, &format!("saved-note-{meeting_id}"));
+        click(visual, &format!("note-row-rename-{meeting_id}"));
+        window
+            .update(visual, |notes, window, cx| {
+                assert_eq!(notes.selected_note(), Some(open_id.as_str()));
+                assert!(notes.rename.focus_handle(cx).is_focused(window));
+                assert_eq!(
+                    notes.rename.read(cx).selection_range(),
+                    0.."Meeting notes".len(),
+                    "all title text is selected on rename"
+                );
+            })
+            .unwrap();
+        visual.simulate_input("Q3 planning");
+        visual.simulate_keystrokes("enter");
+        visual.run_until_parked();
+        window
+            .update(visual, |notes, _, cx| {
+                assert_eq!(notes.renaming, None);
+                assert_eq!(notes.selected_note(), Some(open_id.as_str()));
+                assert!(notes.dirty, "open note stays dirty");
+                assert!(notes.debounce.is_some(), "open note keeps pending debounce");
+                assert_eq!(notes.body.read(cx).content.as_ref(), "Unsaved body edit");
+                let listed = notes
+                    .notes
+                    .iter()
+                    .find(|note| note.id == meeting_id)
+                    .unwrap();
+                assert_eq!(listed.title, "Q3 planning");
+                let stored = locked(&notes.store)
+                    .unwrap()
+                    .get_note(&meeting_id)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(stored.title, "Q3 planning");
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn renaming_the_selected_note_updates_detail_title_and_stored_title(cx: &mut TestAppContext) {
+        let (window, mut visual, ids) =
+            seed_notes(cx, &[("Old title", "Original body"), ("Other", "Other")]);
+        let visual = &mut visual;
+        let selected_id = ids[0].clone();
+        window
+            .update(visual, |notes, _, cx| {
+                notes.select(selected_id.clone(), cx);
+                notes.body.update(cx, |input, cx| {
+                    input.set_text("Pending body edit".into(), cx)
+                });
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        hover(visual, &format!("saved-note-{selected_id}"));
+        click(visual, &format!("note-row-rename-{selected_id}"));
+        visual.simulate_input("Updated title");
+        visual.simulate_keystrokes("enter");
+        visual.run_until_parked();
+        window
+            .update(visual, |notes, _, cx| {
+                assert_eq!(notes.renaming, None);
+                assert_eq!(notes.title.read(cx).content.as_ref(), "Updated title");
+                let stored = locked(&notes.store)
+                    .unwrap()
+                    .get_note(&selected_id)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(stored.title, "Updated title");
+                assert_eq!(stored.body, "Pending body edit");
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn empty_row_rename_keeps_old_title_and_blur_saves_rename(cx: &mut TestAppContext) {
+        let (window, mut visual, ids) = seed_notes(cx, &[("Keep title", "Body")]);
+        let visual = &mut visual;
+        let id = ids[0].clone();
+        hover(visual, &format!("saved-note-{id}"));
+        click(visual, &format!("note-row-rename-{id}"));
+        visual.simulate_input("   ");
+        visual.simulate_keystrokes("enter");
+        visual.run_until_parked();
+        window
+            .update(visual, |notes, _, _| {
+                assert_eq!(notes.renaming, None);
+                let stored = locked(&notes.store)
+                    .unwrap()
+                    .get_note(&id)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(stored.title, "Keep title");
+            })
+            .unwrap();
+        // Losing focus commits a non-empty rename.
+        window
+            .update(visual, |_, window, _| window.activate_window())
+            .unwrap();
+        visual.run_until_parked();
+        hover(visual, &format!("saved-note-{id}"));
+        click(visual, &format!("note-row-rename-{id}"));
+        visual.refresh().unwrap();
+        visual.simulate_input("Saved on blur");
+        window
+            .update(visual, |notes, window, cx| {
+                window.focus(&notes.query.focus_handle(cx), cx);
+            })
+            .unwrap();
+        visual.refresh().unwrap();
+        visual.run_until_parked();
+        window
+            .update(visual, |notes, _, _| {
+                assert_eq!(notes.renaming, None);
+                let stored = locked(&notes.store)
+                    .unwrap()
+                    .get_note(&id)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(stored.title, "Saved on blur");
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn clicking_row_rename_does_not_select_and_switching_actions_saves_rename(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, mut visual, ids) =
+            seed_notes(cx, &[("Regular", "Body"), ("Second", "Second body")]);
+        let visual = &mut visual;
+        let (regular, second) = (ids[0].clone(), ids[1].clone());
+        let opened = Arc::new(Mutex::new(Vec::<MondayNote>::new()));
+        let entity = window.root(visual).unwrap();
+        visual.update({
+            let opened = opened.clone();
+            move |_, cx| {
+                cx.subscribe(&entity, move |_, event: &Event, _| {
+                    if let Event::OpenSprintBoard(note) = event {
+                        opened.lock().unwrap().push(note.clone());
+                    }
+                })
+                .detach()
+            }
+        });
+        let monday = window
+            .update(visual, |notes, _, _| {
+                let store = locked(&notes.store).unwrap();
+                let note = store.create_note(Some("/work".into())).unwrap();
+                store.set_note_language(&note.id, MONDAY).unwrap();
+                let mut upsert = note.upsert(true);
+                upsert.title = "Old Sprint".into();
+                upsert.body =
+                    r#"{"board":"9","boardName":"Sprint","groupBy":"status","mine":true}"#.into();
+                store.upsert_note(&upsert).unwrap().id
+            })
+            .unwrap();
+        window
+            .update(visual, |notes, _, cx| {
+                notes.reload_note(&monday, cx);
+                notes.select(regular.clone(), cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        hover(visual, &format!("saved-note-{monday}"));
+        click(visual, &format!("note-row-rename-{monday}"));
+        window
+            .update(visual, |notes, _, _| {
+                assert_eq!(notes.selected_note(), Some(regular.as_str()));
+                assert!(opened.lock().unwrap().is_empty());
+                assert_eq!(notes.renaming.as_deref(), Some(monday.as_str()));
+            })
+            .unwrap();
+        visual.simulate_input("Renamed Sprint");
+        // Starting another rename saves the active one first.
+        hover(visual, &format!("saved-note-{second}"));
+        click(visual, &format!("note-row-rename-{second}"));
+        window
+            .update(visual, |notes, _, _| {
+                assert_eq!(notes.selected_note(), Some(regular.as_str()));
+                assert_eq!(notes.renaming.as_deref(), Some(second.as_str()));
+                let stored = locked(&notes.store)
+                    .unwrap()
+                    .get_note(&monday)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(stored.title, "Renamed Sprint");
+            })
+            .unwrap();
+        visual.simulate_input("Second renamed");
+        // Starting a delete confirmation also saves the active rename first.
+        hover(visual, &format!("saved-note-{monday}"));
+        click(visual, &format!("note-row-delete-{monday}"));
+        window
+            .update(visual, |notes, _, _| {
+                assert_eq!(notes.renaming, None);
+                assert_eq!(notes.confirm_delete.as_deref(), Some(monday.as_str()));
+                let stored = locked(&notes.store)
+                    .unwrap()
+                    .get_note(&second)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(stored.title, "Second renamed");
             })
             .unwrap();
     }
