@@ -824,10 +824,18 @@ impl Notes {
 
     fn start_delete(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_rename(cx);
-        if self.rename.focus_handle(cx).is_focused(window) {
+        if self.rename.focus_handle(cx).is_focused(window) || window.focused(cx).is_none() {
             window.focus(&self.query.focus_handle(cx), cx);
         }
         self.confirm_delete = Some(id);
+        cx.notify();
+    }
+
+    fn cancel_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.renaming = None;
+        if self.rename.focus_handle(cx).is_focused(window) {
+            window.focus(&self.query.focus_handle(cx), cx);
+        }
         cx.notify();
     }
 
@@ -1951,7 +1959,7 @@ impl Notes {
                                         12.,
                                     ),
                                 )
-                                .child(name),
+                                .child(div().min_w_0().truncate().child(name)),
                         )
                     },
                 ))
@@ -2184,7 +2192,11 @@ impl gpui::Render for Notes {
                     window.focus(&this.query.focus_handle(cx), cx);
                     cx.stop_propagation();
                 } else if key == "escape" {
-                    if this.kanban.update(cx, |board, cx| board.dismiss(cx)) {
+                    if this.renaming.is_some() {
+                        this.cancel_rename(window, cx);
+                    } else if this.confirm_delete.is_some() {
+                        this.confirm_delete = None;
+                    } else if this.kanban.update(cx, |board, cx| board.dismiss(cx)) {
                     } else if this.picker.is_some() {
                         this.picker = None;
                     } else if this.project_open {
@@ -3311,6 +3323,118 @@ mod tests {
                     .unwrap()
                     .unwrap();
                 assert_eq!(stored.title, "Second renamed");
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn escape_cancels_row_rename_and_delete_confirmation_before_closing(cx: &mut TestAppContext) {
+        let (window, mut visual, ids) = seed_notes(
+            cx,
+            &[("Original title", "Body"), ("Second note", "More text")],
+        );
+        let visual = &mut visual;
+        let id = ids[0].clone();
+        let closed = Arc::new(Mutex::new(0usize));
+        let entity = window.root(visual).unwrap();
+        visual.update({
+            let closed = closed.clone();
+            move |_, cx| {
+                cx.subscribe(&entity, move |_, event: &Event, _| {
+                    if matches!(event, Event::Close) {
+                        *closed.lock().unwrap() += 1;
+                    }
+                })
+                .detach()
+            }
+        });
+        window
+            .update(visual, |notes, window, cx| {
+                notes.list_width = 240.;
+                window.activate_window();
+                cx.notify();
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+
+        // Escape during rename restores the old title even when on_blur is active.
+        hover(visual, &format!("saved-note-{id}"));
+        let row_bounds = visual
+            .debug_bounds(Box::leak(format!("saved-note-{id}").into_boxed_str()))
+            .unwrap();
+        let rename_bounds = visual
+            .debug_bounds(Box::leak(format!("note-row-rename-{id}").into_boxed_str()))
+            .unwrap();
+        let delete_bounds = visual
+            .debug_bounds(Box::leak(format!("note-row-delete-{id}").into_boxed_str()))
+            .unwrap();
+        assert!(
+            rename_bounds.left() >= row_bounds.left()
+                && delete_bounds.right() <= row_bounds.right(),
+            "hover buttons stay inside the row at the narrowest list width (240px)"
+        );
+        click(visual, &format!("note-row-rename-{id}"));
+        visual.refresh().unwrap();
+        visual.simulate_input("Aborted title");
+        visual.simulate_keystrokes("escape");
+        visual.refresh().unwrap();
+        visual.run_until_parked();
+        window
+            .update(visual, |notes, _, _| {
+                assert_eq!(notes.renaming, None);
+                assert_eq!(*closed.lock().unwrap(), 0);
+                let stored = locked(&notes.store)
+                    .unwrap()
+                    .get_note(&id)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(stored.title, "Original title");
+                let listed = notes.notes.iter().find(|note| note.id == id).unwrap();
+                assert_eq!(listed.title, "Original title");
+            })
+            .unwrap();
+
+        // Escape cancels delete confirmation before pickers or closing.
+        hover(visual, &format!("saved-note-{id}"));
+        click(visual, &format!("note-row-delete-{id}"));
+        let yes_bounds = visual
+            .debug_bounds(Box::leak(
+                format!("note-row-delete-yes-{id}").into_boxed_str(),
+            ))
+            .unwrap();
+        let no_bounds = visual
+            .debug_bounds(Box::leak(
+                format!("note-row-delete-no-{id}").into_boxed_str(),
+            ))
+            .unwrap();
+        assert!(
+            yes_bounds.left() >= row_bounds.left() && no_bounds.right() <= row_bounds.right(),
+            "delete confirmation buttons stay inside the row at 240px width"
+        );
+        window
+            .update(visual, |notes, _, _| {
+                notes.picker = Some(Picker::New);
+            })
+            .unwrap();
+        visual.simulate_keystrokes("escape");
+        visual.run_until_parked();
+        window
+            .update(visual, |notes, _, _| {
+                assert_eq!(notes.confirm_delete, None);
+                assert_eq!(
+                    notes.picker,
+                    Some(Picker::New),
+                    "delete confirmation is dismissed before the picker"
+                );
+                assert_eq!(*closed.lock().unwrap(), 0);
+                assert!(
+                    locked(&notes.store)
+                        .unwrap()
+                        .get_note(&id)
+                        .unwrap()
+                        .is_some()
+                );
             })
             .unwrap();
     }
