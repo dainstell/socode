@@ -89,6 +89,8 @@ pub(crate) struct Notes {
     image_drag: bool,
     list_width: f32,
     resize: Option<(f32, f32)>,
+    hovered: Option<String>,
+    confirm_delete: Option<String>,
     blurs_bound: bool,
     _subscriptions: Vec<Subscription>,
 }
@@ -199,6 +201,8 @@ impl Notes {
             image_drag: false,
             list_width: 280.,
             resize: None,
+            hovered: None,
+            confirm_delete: None,
             blurs_bound: false,
             _subscriptions: subscriptions,
         };
@@ -408,6 +412,16 @@ impl Notes {
                             notes.insert(0, draft);
                         }
                         this.notes = notes;
+                        if let Some(id) = &this.confirm_delete
+                            && !this.notes.iter().any(|note| &note.id == id)
+                        {
+                            this.confirm_delete = None;
+                        }
+                        if let Some(id) = &this.hovered
+                            && !this.notes.iter().any(|note| &note.id == id)
+                        {
+                            this.hovered = None;
+                        }
                         let next = this
                             .selected
                             .clone()
@@ -572,12 +586,21 @@ impl Notes {
     }
 
     fn select(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.confirm_delete.as_ref() == Some(&id) {
+            return;
+        }
+        let cleared = self.confirm_delete.take().is_some();
         if self.selected.as_ref() != Some(&id) {
             self.flush(cx);
             if self.dirty {
+                if cleared {
+                    cx.notify();
+                }
                 return;
             }
             self.load_selection(Some(id), cx);
+        } else if cleared {
+            cx.notify();
         }
         self.open_sprint_board(cx);
     }
@@ -697,6 +720,7 @@ impl Notes {
                     self.languages.insert(id.clone(), language.to_owned());
                 }
                 self.picker = None;
+                self.confirm_delete = None;
                 self.notes.insert(0, note);
                 self.query
                     .update(cx, |input, cx| input.set_text(String::new(), cx));
@@ -712,21 +736,38 @@ impl Notes {
         cx.notify();
     }
 
-    fn delete(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.selected.clone() else {
-            return;
-        };
-        self.debounce = None;
-        let result = locked(&self.store).and_then(|store| store.delete_note(&id));
+    fn delete(&mut self, id: &str, cx: &mut Context<Self>) {
+        let selected = self.selected.as_deref() == Some(id);
+        if selected {
+            self.debounce = None;
+        }
+        let result = locked(&self.store).and_then(|store| store.delete_note(id));
         match result {
             Ok(()) => {
                 self.revision = self.revision.wrapping_add(1);
                 self.notes.retain(|note| note.id != id);
-                self.modes.remove(&id);
-                self.dirty = false;
-                self.load_selection(self.first_shown(), cx);
+                self.modes.remove(id);
+                self.languages.remove(id);
+                if self.confirm_delete.as_deref() == Some(id) {
+                    self.confirm_delete = None;
+                }
+                if self.hovered.as_deref() == Some(id) {
+                    self.hovered = None;
+                }
+                if selected {
+                    self.dirty = false;
+                    self.error = None;
+                    self.load_selection(self.first_shown(), cx);
+                } else if !self.dirty {
+                    self.error = None;
+                }
             }
-            Err(error) => self.error = Some(error),
+            Err(error) => {
+                if self.confirm_delete.as_deref() == Some(id) {
+                    self.confirm_delete = None;
+                }
+                self.error = Some(error);
+            }
         }
         cx.notify();
     }
@@ -1367,7 +1408,11 @@ impl Notes {
                     .hover(|style| style.bg(content(0.08)))
                     .child(icon("trash", 14.).text_color(danger))
                     .child("Delete")
-                    .on_click(cx.listener(|this, _, _, cx| this.delete(cx))),
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(id) = this.selected.clone() {
+                            this.delete(&id, cx);
+                        }
+                    })),
             )
             .when_some(source, |d, source| {
                 d.child(
@@ -1602,6 +1647,260 @@ impl Notes {
             )
             .into_any_element()
     }
+    fn note_row(&self, note: &Note, cx: &mut Context<Self>) -> AnyElement {
+        let id = note.id.clone();
+        let active = self.selected.as_ref() == Some(&id);
+        let confirming = self.confirm_delete.as_ref() == Some(&id);
+        let hovered = self.hovered.as_ref() == Some(&id);
+        let show_actions = hovered && !confirming;
+        let row = div()
+            .id(SharedString::from(format!("saved-note-{id}")))
+            .debug_selector({
+                let id = id.clone();
+                move || format!("saved-note-{id}")
+            })
+            .relative()
+            .role(Role::Button)
+            .aria_label(note.title.clone())
+            .aria_selected(active)
+            .mb(px(2.))
+            .px(px(10.))
+            .py_2()
+            .rounded_md()
+            .text_color(content(0.8))
+            .hover(|style| style.bg(content(0.05)))
+            .when(active, |d| d.bg(content(0.1)))
+            .on_hover(cx.listener({
+                let id = id.clone();
+                move |this, hovered: &bool, _, cx| {
+                    if *hovered {
+                        this.hovered = Some(id.clone());
+                    } else if this.hovered.as_ref() == Some(&id) {
+                        this.hovered = None;
+                    }
+                    cx.notify();
+                }
+            }))
+            .on_click(cx.listener({
+                let id = id.clone();
+                move |this, _, _, cx| this.select(id.clone(), cx)
+            }));
+        if confirming {
+            let danger: gpui::Hsla = gpui::rgb(0xf87171).into();
+            return row
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(content(0.9))
+                        .child("Delete this note?"),
+                )
+                .child(
+                    div()
+                        .mt_2()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .id("note-row-delete-yes")
+                                .debug_selector({
+                                    let id = id.clone();
+                                    move || format!("note-row-delete-yes-{id}")
+                                })
+                                .role(Role::Button)
+                                .aria_label("Delete")
+                                .h(px(24.))
+                                .px_2p5()
+                                .rounded_md()
+                                .flex()
+                                .items_center()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .bg(danger.opacity(0.15))
+                                .text_color(danger)
+                                .hover(move |style| style.bg(danger.opacity(0.25)))
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener({
+                                    let id = id.clone();
+                                    move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.delete(&id, cx);
+                                    }
+                                }))
+                                .child("Delete"),
+                        )
+                        .child(
+                            div()
+                                .id("note-row-delete-no")
+                                .debug_selector({
+                                    let id = id.clone();
+                                    move || format!("note-row-delete-no-{id}")
+                                })
+                                .role(Role::Button)
+                                .aria_label("Keep")
+                                .h(px(24.))
+                                .px_2p5()
+                                .rounded_md()
+                                .flex()
+                                .items_center()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(content(0.65))
+                                .hover(|style| style.bg(content(0.08)).text_color(content(1.)))
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.confirm_delete = None;
+                                    cx.notify();
+                                }))
+                                .child("Keep"),
+                        ),
+                )
+                .into_any_element();
+        }
+        let kanban = self.is_kanban(&note.id);
+        let monday = self.is_monday(&note.id);
+        let preview = if kanban {
+            Board::parse(&note.body).summary()
+        } else if monday {
+            "Lives in Sprint mode".into()
+        } else {
+            note.preview()
+        };
+        let actions = div()
+            .absolute()
+            .top(px(4.))
+            .right(px(6.))
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .child(
+                icon_button("note-row-delete", "Delete note", "trash")
+                    .size(px(22.))
+                    .debug_selector({
+                        let id = id.clone();
+                        move || format!("note-row-delete-{id}")
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener({
+                        let id = id.clone();
+                        move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.confirm_delete = Some(id.clone());
+                            cx.notify();
+                        }
+                    })),
+            );
+        row.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_size(px(11.))
+                .text_color(content(0.45))
+                .child(div().flex_1().min_w_0().truncate().when_some(
+                    note.project_name(),
+                    |d, name| {
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    self.project_mark(
+                                        note.source_cwd.as_deref().unwrap_or(""),
+                                        12.,
+                                    ),
+                                )
+                                .child(name),
+                        )
+                    },
+                ))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .when(show_actions, |d| d.min_w(px(44.)).invisible())
+                        .child(relative_time(note.updated_at)),
+                ),
+        )
+        .child(
+            div()
+                .mt_1()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .child(if kanban {
+                    icon("kanban", 14.)
+                        .text_color(content(0.7))
+                        .into_any_element()
+                } else if monday {
+                    icon("inbox-monday", 14.)
+                        .text_color(content(0.7))
+                        .into_any_element()
+                } else {
+                    crate::activity::file_icon(
+                        &format!("note.{}", self.language_of(&note.id).extension),
+                        14.,
+                    )
+                    .into_any_element()
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(content(1.))
+                        .child(note.title.clone()),
+                ),
+        )
+        .when(!preview.is_empty(), |d| {
+            d.child(
+                div()
+                    .mt_1()
+                    .truncate()
+                    .text_size(px(12.))
+                    .text_color(content(0.45))
+                    .child(preview),
+            )
+        })
+        .when(!note.tags.is_empty(), |d| {
+            d.child(
+                div()
+                    .mt_1p5()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .overflow_hidden()
+                    .children(note.tags.iter().take(3).map(|tag| {
+                        div()
+                            .max_w(px(96.))
+                            .truncate()
+                            .rounded_sm()
+                            .bg(content(0.08))
+                            .px_1p5()
+                            .py(px(2.))
+                            .text_size(px(10.))
+                            .text_color(content(0.55))
+                            .child(format!("#{tag}"))
+                    }))
+                    .when(note.tags.len() > 3, |d| {
+                        d.child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(content(0.4))
+                                .child(format!("+{}", note.tags.len() - 3)),
+                        )
+                    }),
+            )
+        })
+        .when(show_actions, |d| d.child(actions))
+        .into_any_element()
+    }
 }
 
 impl gpui::Render for Notes {
@@ -1661,23 +1960,7 @@ impl gpui::Render for Notes {
                 .child(self.new_type_button(cx)))
             .child(div().id("notes-list").role(Role::ListBox).aria_label("Saved notes").flex_1().min_h_0().overflow_y_scroll().p(px(6.))
                 .when(visible.is_empty(), |d| d.child(div().px_1p5().py_2().text_size(px(12.)).text_color(content(0.5)).child(if self.loading { "Loading notes…" } else if !query.trim().is_empty() { "No matching notes" } else if self.scope.is_some() && !self.all_projects && !self.notes.is_empty() { "No notes in this project yet. Create one here, or show every project's notes with All." } else { "No notes yet. Save a turn from the transcript, or create one here." })))
-                .children(visible.iter().enumerate().map(|(ix, note)| {
-                    let id = note.id.clone();
-                    let active = self.selected.as_ref() == Some(&id);
-                    let kanban = self.is_kanban(&note.id);
-                    let monday = self.is_monday(&note.id);
-                    let preview = if kanban { Board::parse(&note.body).summary() } else if monday { "Lives in Sprint mode".into() } else { note.preview() };
-                    div().id(("saved-note", ix)).debug_selector({ let id = id.clone(); move || format!("saved-note-{id}") }).role(Role::Button).aria_label(note.title.clone()).aria_selected(active).mb(px(2.)).px(px(10.)).py_2().rounded_md().text_color(content(0.8)).hover(|style| style.bg(content(0.05))).when(active, |d| d.bg(content(0.1)))
-                        .child(div().flex().items_center().gap_2().text_size(px(11.)).text_color(content(0.45))
-                            .child(div().flex_1().truncate().when_some(note.project_name(), |d, name| d.child(div().flex().items_center().gap_1p5().child(self.project_mark(note.source_cwd.as_deref().unwrap_or(""), 12.)).child(name))))
-                            .child(relative_time(note.updated_at)))
-                        .child(div().mt_1().flex().items_center().gap_1p5().child(if kanban { icon("kanban", 14.).text_color(content(0.7)).into_any_element() } else if monday { icon("inbox-monday", 14.).text_color(content(0.7)).into_any_element() } else { crate::activity::file_icon(&format!("note.{}", self.language_of(&note.id).extension), 14.).into_any_element() }).child(div().flex_1().min_w_0().truncate().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(content(1.)).child(note.title.clone())))
-                        .when(!preview.is_empty(), |d| d.child(div().mt_1().truncate().text_size(px(12.)).text_color(content(0.45)).child(preview)))
-                        .when(!note.tags.is_empty(), |d| d.child(div().mt_1p5().flex().items_center().gap_1().overflow_hidden()
-                            .children(note.tags.iter().take(3).map(|tag| div().max_w(px(96.)).truncate().rounded_sm().bg(content(0.08)).px_1p5().py(px(2.)).text_size(px(10.)).text_color(content(0.55)).child(format!("#{tag}"))))
-                            .when(note.tags.len() > 3, |d| d.child(div().text_size(px(10.)).text_color(content(0.4)).child(format!("+{}", note.tags.len() - 3))))))
-                        .on_click(cx.listener(move |this, _, _, cx| this.select(id.clone(), cx)))
-                })))
+                .children(visible.iter().map(|note| self.note_row(note, cx))))
             .child(div().id("resize-notes-list").role(Role::Splitter).aria_label("Resize notes list").absolute().top_0().bottom_0().right(px(-3.)).w(px(6.)).cursor(CursorStyle::ResizeLeftRight).hover(|style| style.bg(content(0.1)))
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| { if event.click_count == 2 { this.list_width = 280.; } else { this.resize = Some((event.position.x.as_f32(), this.list_width)); } cx.notify(); })));
         let detail = if let Some(note) = self.draft(cx) {
@@ -2380,5 +2663,246 @@ mod tests {
         click(visual, "create-note-typed");
         assert!(visual.debug_bounds("note-type-kanban").is_some());
         assert!(visual.debug_bounds("note-type-monday").is_none());
+    }
+
+    fn hover(visual: &mut VisualTestContext, selector: &str) {
+        let bounds = visual
+            .debug_bounds(Box::leak(selector.to_owned().into_boxed_str()))
+            .unwrap_or_else(|| panic!("{selector} is on screen"));
+        visual.simulate_mouse_move(bounds.center(), None, Default::default());
+        visual.run_until_parked();
+    }
+
+    fn seed_notes(
+        cx: &mut TestAppContext,
+        items: &[(&str, &str)],
+    ) -> (gpui::WindowHandle<Notes>, VisualTestContext, Vec<String>) {
+        cx.update(|cx| {
+            input::bind(cx);
+            crate::popover::bind(cx);
+        });
+        let window = open(cx);
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        visual.simulate_resize(gpui::size(px(1200.), px(800.)));
+        let ids = window
+            .update(&mut visual, |notes, _, _| {
+                let store = locked(&notes.store).unwrap();
+                let mut ids = Vec::new();
+                for (title, body) in items {
+                    let note = store.create_note(Some("/work".into())).unwrap();
+                    let mut upsert = note.upsert(true);
+                    upsert.title = (*title).into();
+                    upsert.body = (*body).into();
+                    ids.push(store.upsert_note(&upsert).unwrap().id);
+                }
+                ids
+            })
+            .unwrap();
+        window
+            .update(&mut visual, |notes, _, cx| notes.refresh(cx))
+            .unwrap();
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        (window, visual, ids)
+    }
+
+    #[gpui::test]
+    fn deleting_an_unselected_note_from_its_row_keeps_selection_and_unsaved_edits(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, mut visual, ids) = seed_notes(
+            cx,
+            &[("First note", "Alpha body"), ("Scratch", "Throwaway")],
+        );
+        let visual = &mut visual;
+        let (first, scratch) = (ids[0].clone(), ids[1].clone());
+        window
+            .update(visual, |notes, _, cx| {
+                notes.select(first.clone(), cx);
+                notes.body.update(cx, |input, cx| {
+                    input.set_text("Unsaved body edit".into(), cx)
+                });
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        assert!(
+            visual
+                .debug_bounds(Box::leak(
+                    format!("note-row-delete-{scratch}").into_boxed_str()
+                ))
+                .is_none(),
+            "row actions stay hidden until hovered"
+        );
+        hover(visual, &format!("saved-note-{scratch}"));
+        click(visual, &format!("note-row-delete-{scratch}"));
+        assert!(
+            visual
+                .debug_bounds(Box::leak(
+                    format!("note-row-delete-yes-{scratch}").into_boxed_str()
+                ))
+                .is_some()
+        );
+        window
+            .update(visual, |notes, _, _| {
+                assert_eq!(notes.selected_note(), Some(first.as_str()));
+            })
+            .unwrap();
+        click(visual, &format!("note-row-delete-yes-{scratch}"));
+        window
+            .update(visual, |notes, _, cx| {
+                assert_eq!(notes.selected_note(), Some(first.as_str()));
+                assert!(notes.dirty, "open note keeps its dirty state");
+                assert!(notes.debounce.is_some(), "open note keeps pending debounce");
+                assert_eq!(notes.body.read(cx).content.as_ref(), "Unsaved body edit");
+                assert_eq!(notes.notes.len(), 1);
+                assert!(
+                    locked(&notes.store)
+                        .unwrap()
+                        .get_note(&scratch)
+                        .unwrap()
+                        .is_none()
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn deleting_the_selected_note_from_its_row_selects_first_shown(cx: &mut TestAppContext) {
+        let (window, mut visual, ids) = seed_notes(cx, &[("One", "Body one"), ("Two", "Body two")]);
+        let visual = &mut visual;
+        let (one, two) = (ids[0].clone(), ids[1].clone());
+        window
+            .update(visual, |notes, _, cx| {
+                notes.select(one.clone(), cx);
+                notes
+                    .body
+                    .update(cx, |input, cx| input.set_text("Pending edit".into(), cx));
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        hover(visual, &format!("saved-note-{one}"));
+        click(visual, &format!("note-row-delete-{one}"));
+        click(visual, &format!("note-row-delete-yes-{one}"));
+        visual.executor().advance_clock(Duration::from_millis(500));
+        visual.run_until_parked();
+        window
+            .update(visual, |notes, _, cx| {
+                assert_eq!(notes.selected_note(), Some(two.as_str()));
+                assert_eq!(notes.body.read(cx).content.as_ref(), "Body two");
+                assert!(!notes.dirty);
+                assert!(notes.debounce.is_none());
+                assert!(
+                    locked(&notes.store)
+                        .unwrap()
+                        .get_note(&one)
+                        .unwrap()
+                        .is_none(),
+                    "dropped pending save does not resurrect the deleted note"
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn keep_and_clicking_another_row_cancel_row_delete(cx: &mut TestAppContext) {
+        let (window, mut visual, ids) =
+            seed_notes(cx, &[("Keep me", "Body"), ("Other", "Other body")]);
+        let visual = &mut visual;
+        let (keep_me, other) = (ids[0].clone(), ids[1].clone());
+        window
+            .update(visual, |notes, _, cx| notes.select(other.clone(), cx))
+            .unwrap();
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        hover(visual, &format!("saved-note-{keep_me}"));
+        click(visual, &format!("note-row-delete-{keep_me}"));
+        click(visual, &format!("note-row-delete-no-{keep_me}"));
+        assert!(
+            visual
+                .debug_bounds(Box::leak(
+                    format!("note-row-delete-yes-{keep_me}").into_boxed_str()
+                ))
+                .is_none()
+        );
+        window
+            .update(visual, |notes, _, _| {
+                assert_eq!(notes.selected_note(), Some(other.as_str()));
+                assert!(
+                    locked(&notes.store)
+                        .unwrap()
+                        .get_note(&keep_me)
+                        .unwrap()
+                        .is_some()
+                );
+            })
+            .unwrap();
+        // Clicking another row also cancels an open delete confirmation.
+        hover(visual, &format!("saved-note-{keep_me}"));
+        click(visual, &format!("note-row-delete-{keep_me}"));
+        click(visual, &format!("saved-note-{other}"));
+        assert!(
+            visual
+                .debug_bounds(Box::leak(
+                    format!("note-row-delete-yes-{keep_me}").into_boxed_str()
+                ))
+                .is_none()
+        );
+    }
+
+    #[gpui::test]
+    fn clicking_row_delete_does_not_select_or_open_sprint_mode(cx: &mut TestAppContext) {
+        let (window, mut visual, ids) = seed_notes(cx, &[("Regular", "Body")]);
+        let visual = &mut visual;
+        let regular = ids[0].clone();
+        let opened = Arc::new(Mutex::new(Vec::<MondayNote>::new()));
+        let entity = window.root(visual).unwrap();
+        visual.update({
+            let opened = opened.clone();
+            move |_, cx| {
+                cx.subscribe(&entity, move |_, event: &Event, _| {
+                    if let Event::OpenSprintBoard(note) = event {
+                        opened.lock().unwrap().push(note.clone());
+                    }
+                })
+                .detach()
+            }
+        });
+        let monday = window
+            .update(visual, |notes, _, _| {
+                let store = locked(&notes.store).unwrap();
+                let note = store.create_note(Some("/work".into())).unwrap();
+                store.set_note_language(&note.id, MONDAY).unwrap();
+                let mut upsert = note.upsert(true);
+                upsert.title = "Old Sprint".into();
+                upsert.body =
+                    r#"{"board":"9","boardName":"Sprint","groupBy":"status","mine":true}"#.into();
+                store.upsert_note(&upsert).unwrap().id
+            })
+            .unwrap();
+        window
+            .update(visual, |notes, _, cx| {
+                notes.reload_note(&monday, cx);
+                notes.select(regular.clone(), cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        hover(visual, &format!("saved-note-{monday}"));
+        click(visual, &format!("note-row-delete-{monday}"));
+        window
+            .update(visual, |notes, _, _| {
+                assert_eq!(notes.selected_note(), Some(regular.as_str()));
+                assert!(opened.lock().unwrap().is_empty());
+            })
+            .unwrap();
+        click(visual, &format!("note-row-delete-no-{monday}"));
+        window
+            .update(visual, |notes, _, _| {
+                assert_eq!(notes.selected_note(), Some(regular.as_str()));
+                assert!(opened.lock().unwrap().is_empty());
+            })
+            .unwrap();
     }
 }
