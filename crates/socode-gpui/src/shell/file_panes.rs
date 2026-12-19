@@ -949,4 +949,197 @@ mod tests {
             })
             .unwrap();
     }
+
+    #[gpui::test]
+    fn clicking_a_commit_panel_file_opens_preview_and_keeps_list_focus_for_shortcuts(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = crate::commit_form::tests::repo();
+        let cwd = dir.path().to_string_lossy().into_owned();
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::input::bind(cx);
+            crate::commit_form::bind(cx);
+            crate::shell::bind_keys(cx);
+            cx.set_global(crate::settings::Preferences::default());
+        });
+
+        let store = socode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let session = store.create("claude", &cwd).unwrap();
+        let session_id = session.id;
+        let mut state = Workspace {
+            new_layout_boxy: false,
+            right_panel_open: true,
+            right_panel_tab: crate::right_panel::RightTab::Changes,
+            ..Default::default()
+        };
+        state.add_project(&cwd);
+        state.open(session_id);
+        let saved = serde_json::to_string(&state).unwrap();
+        let store = Arc::new(Mutex::new(store));
+
+        let shell_window = cx.update(|cx| {
+            cx.open_window(
+                gpui::WindowOptions {
+                    window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::new(
+                        point(px(0.), px(0.)),
+                        gpui::size(px(1200.), px(800.)),
+                    ))),
+                    ..Default::default()
+                },
+                |window, cx| {
+                    cx.new(|cx| {
+                        let mut shell =
+                            Shell::new(store, vec![session], cwd.clone(), Some(saved), cx);
+                        shell.ensure_session(session_id, cx);
+                        shell.ensure_right_panel(window, cx);
+                        shell
+                    })
+                },
+            )
+            .unwrap()
+        });
+        let settle = |visual: &mut VisualTestContext| {
+            for _ in 0..5 {
+                visual
+                    .executor()
+                    .advance_clock(std::time::Duration::from_millis(300));
+                visual.run_until_parked();
+            }
+            visual.refresh().unwrap();
+            visual.run_until_parked();
+        };
+        let visual = &mut VisualTestContext::from_window(shell_window.into(), cx);
+        settle(visual);
+
+        // Simulate a real mouse click on a.txt in the Commit panel's file list.
+        let row = visual
+            .debug_bounds("commit-row-file:a.txt")
+            .expect("a.txt row rendered in Commit panel");
+        visual.simulate_click(row.center(), Default::default());
+        settle(visual);
+
+        // The preview review tab for a.txt must be open.
+        let (review_pane, sessions_after_click, tabs_after_click) = shell_window
+            .update(visual, |shell, _, cx| {
+                let pane = shell
+                    .reviews
+                    .iter()
+                    .find_map(|(&id, review)| {
+                        review
+                            .read(cx)
+                            .state
+                            .tabs
+                            .iter()
+                            .any(|tab| match tab {
+                                ReviewTab::Changes {
+                                    path: Some(path), ..
+                                } => path.ends_with("a.txt"),
+                                _ => false,
+                            })
+                            .then_some(id)
+                    })
+                    .expect("preview review tab for a.txt must be open");
+                assert_eq!(shell.workspace.preview_of_group(pane), Some(pane));
+                (pane, shell.sessions.len(), shell.workspace.tabs.len())
+            })
+            .unwrap();
+
+        // Pressing Cmd+D (Ctrl+D off macOS) right after clicking opens DiffWindow and does NOT split.
+        let show_diff_key = if cfg!(target_os = "macos") {
+            "cmd-d"
+        } else {
+            "ctrl-d"
+        };
+        visual.simulate_keystrokes(show_diff_key);
+        settle(visual);
+
+        let diff_windows: Vec<gpui::WindowHandle<crate::diff_window::DiffWindow>> =
+            visual.update(|_, cx| {
+                cx.windows()
+                    .into_iter()
+                    .filter_map(|w| w.downcast::<crate::diff_window::DiffWindow>())
+                    .collect()
+            });
+        assert_eq!(
+            diff_windows.len(),
+            1,
+            "Cmd+D after clicking a Commit panel file must open one DiffWindow"
+        );
+        diff_windows[0]
+            .update(visual, |diff_window, _, cx| {
+                let view = diff_window.diff_view().read(cx);
+                assert_eq!(view.files().len(), 1);
+                assert_eq!(view.files()[0].path, "a.txt");
+            })
+            .unwrap();
+        shell_window
+            .update(visual, |shell, _, _| {
+                assert_eq!(
+                    shell.sessions.len(),
+                    sessions_after_click,
+                    "Cmd+D in Commit panel must not add a session"
+                );
+                assert_eq!(
+                    shell.workspace.tabs.len(),
+                    tabs_after_click,
+                    "Cmd+D in Commit panel must not add a tab"
+                );
+            })
+            .unwrap();
+
+        // Cmd+Option+Z also reaches the Commit panel file list after the row click.
+        let rollback_key = if cfg!(target_os = "macos") {
+            "cmd-alt-z"
+        } else {
+            "ctrl-alt-z"
+        };
+        visual.simulate_keystrokes(rollback_key);
+        visual.run_until_parked();
+        shell_window
+            .update(visual, |shell, _, cx| {
+                let changes = shell.right_panel.as_ref().unwrap().read(cx).changes.clone();
+                let form = changes.read(cx).form().clone();
+                assert!(
+                    form.read(cx).pending.is_some(),
+                    "Cmd+Option+Z after clicking a Commit panel file must open rollback confirmation"
+                );
+                form.update(cx, |form, cx| {
+                    form.pending = None;
+                    cx.notify();
+                });
+            })
+            .unwrap();
+
+        // Clicking into the review pane moves focus there, and Cmd+D splits as everywhere else.
+        shell_window
+            .update(visual, |shell, window, cx| {
+                shell.focus_pane(review_pane, window, cx);
+            })
+            .unwrap();
+        settle(visual);
+        visual.simulate_keystrokes(show_diff_key);
+        settle(visual);
+
+        let diff_windows_after: Vec<gpui::WindowHandle<crate::diff_window::DiffWindow>> = visual
+            .update(|_, cx| {
+                cx.windows()
+                    .into_iter()
+                    .filter_map(|w| w.downcast::<crate::diff_window::DiffWindow>())
+                    .collect()
+            });
+        assert_eq!(
+            diff_windows_after.len(),
+            1,
+            "Cmd+D from the review pane must not open another DiffWindow"
+        );
+        shell_window
+            .update(visual, |shell, _, _| {
+                assert!(
+                    shell.sessions.len() > sessions_after_click,
+                    "Cmd+D from the review pane must split and add a session"
+                );
+            })
+            .unwrap();
+    }
 }

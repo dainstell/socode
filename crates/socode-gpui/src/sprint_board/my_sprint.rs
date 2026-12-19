@@ -24,7 +24,7 @@ use gpui::{
     Role, SharedString, Subscription, Task, Window, div, prelude::*, px,
 };
 use socode_core::integrations::{
-    Account, TrackerError,
+    Account, Provider, TrackerError,
     sprint::{Card, Sprint, SprintBoard, SprintView},
     start::CardLinks,
 };
@@ -59,6 +59,8 @@ pub(crate) struct MySprint {
     resolved: bool,
     /// The project has a binding or a picked board.
     has_board: bool,
+    /// The tracker the board comes from.
+    provider: Provider,
     /// The binding's board, which the board keys its lane layout by.
     board_key: Option<String>,
     /// `set_project` has been called once.
@@ -134,6 +136,7 @@ impl MySprint {
             prefs,
             resolved: false,
             has_board: false,
+            provider: super::FALLBACK_PROVIDER,
             board_key: None,
             started: false,
             account: None,
@@ -326,6 +329,7 @@ impl MySprint {
     fn apply(&mut self, loaded: Loaded, live: bool, cx: &mut Context<Self>) {
         self.resolved = true;
         self.has_board = loaded.binding.is_some();
+        self.provider = loaded.provider;
         self.board_key = (loaded.binding.as_ref())
             .map(|b| b.board.clone())
             .filter(|b| !b.is_empty());
@@ -357,7 +361,9 @@ impl MySprint {
             Some(Err(error)) => {
                 if live && !offline {
                     self.error = Some(match error {
-                        TrackerError::NotConnected => "monday.com is not connected.".into(),
+                        TrackerError::NotConnected => {
+                            format!("{} is not connected.", self.provider.label())
+                        }
                         error => error.to_string(),
                     });
                 }
@@ -371,9 +377,10 @@ impl MySprint {
         let Some(card) = self.data.as_ref().and_then(|d| d.board.card(&id)) else {
             return;
         };
-        let board = card.board_id.clone();
+        let (provider, board) = (card.provider, card.board_id.clone());
         let (data_dir, project) = (self.data_dir.clone(), self.project.clone());
-        let view = cx.new(|cx| CardDetail::standalone(id, board, data_dir, project, cx).filling());
+        let view = cx
+            .new(|cx| CardDetail::standalone(provider, id, board, data_dir, project, cx).filling());
         let events = cx.subscribe(
             &view,
             |this, _, event: &card_detail::Event, cx| match event {
@@ -387,7 +394,9 @@ impl MySprint {
                 }),
                 // monday.com took an edit: the list follows.
                 card_detail::Event::Changed { .. } => this.reload(false, cx),
-                card_detail::Event::Edit { .. } | card_detail::Event::Notice(_) => {}
+                card_detail::Event::Edit { .. }
+                | card_detail::Event::Delete { .. }
+                | card_detail::Event::Notice(_) => {}
             },
         );
         window.focus(&view.focus_handle(cx), cx);
@@ -495,17 +504,18 @@ impl MySprint {
             message(
                 "my-sprint-unavailable",
                 "Sprints are unavailable".into(),
-                "SOCode has no data folder to keep monday.com boards in.".into(),
+                "SOCode has no data folder to keep tracker boards in.".into(),
             )
         } else if !self.resolved {
             message("my-sprint-loading", "Loading…".into(), String::new())
         } else if self.data.is_none() && self.connected == Some(false) && self.has_board {
-            let body = "Add your monday.com API token in Settings → Integrations.";
+            let label = self.provider.label();
+            let body = format!("Add your {label} API token in Settings → Integrations.");
             return Some(
                 self.message(
                     "my-sprint-not-connected",
-                    "monday.com is not connected".into(),
-                    body.into(),
+                    format!("{label} is not connected"),
+                    body,
                     Some(
                         button("my-sprint-connect", "Open Settings → Integrations")
                             .child("Open Settings → Integrations")
@@ -520,8 +530,10 @@ impl MySprint {
                 "my-sprint-no-board",
                 "No sprint board for this project".into(),
                 if not_connected {
-                    "Connect monday.com in Settings → Integrations, then pick the team's board."
-                        .into()
+                    format!(
+                        "Connect {} in Settings → Integrations, then pick the team's board.",
+                        self.provider.label()
+                    )
                 } else {
                     "Bind a board in the project's Integrations settings, or pick one on the \
                      Sprint board."
@@ -561,7 +573,7 @@ impl MySprint {
                 "my-sprint-empty",
                 "No cards of yours".into(),
                 if self.me().is_none() {
-                    "monday.com has not said who you are yet.".into()
+                    format!("{} has not said who you are yet.", self.provider.label())
                 } else {
                     format!("Nothing in {sprint} is assigned to you.")
                 },

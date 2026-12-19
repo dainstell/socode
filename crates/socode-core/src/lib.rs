@@ -42,6 +42,7 @@ pub mod scratches;
 pub mod session_filters;
 pub mod session_groups;
 pub mod session_title;
+pub mod sprint_bridge;
 pub mod store;
 pub mod subagents;
 pub mod telemetry;

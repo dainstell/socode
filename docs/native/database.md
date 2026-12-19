@@ -61,7 +61,8 @@ else) comes from `lsof`.
 **Databases**, left of the branch button, lists the project's sources with a
 status dot (green connected, blue tunnel open, yellow opening, red error,
 orange port taken). Its menu connects and disconnects, opens and stops tunnels,
-shows the tunnel log, sets agent access (Off, Read, Read & write) and offers
+shows the tunnel log, sets agent access (Off, Read, Read & write with each
+write asked, Read & write never asking) and offers
 **Find existing connections…**, which reads:
 
 - aliases and functions in `~/.zshrc` and the other shell start-up files that
@@ -80,8 +81,22 @@ the project's sources whose agent access is not Off. Its tools are
 `db_list_sources`, `db_list_databases`, `db_list_schemas`, `db_list_tables`,
 `db_describe_table`, `db_search`, `db_query`, `db_explain` and `db_execute`.
 Reads always run read-only, one statement at a time, limited in rows, time and
-size. `db_execute` works only on **Read & write** sources and the user approves
-each call. Every agent statement lands with its result in the source's
+size. `db_execute` works only on **Read & write** sources.
+
+SOCode asks the user itself, in a dialog over the window, whatever the
+session's permission mode (Full access included):
+
+- before an agent's call connects to a source nothing is connected to yet
+  (opening its tunnel if it is stopped). Once allowed, or once the user
+  connects in the Database view, agents use it until it is disconnected or
+  edited, or SOCode quits;
+- before every `db_execute`, showing the statement formatted. Only the
+  **Read & write, never ask** access runs writes without asking; it is
+  picked in the footer's menu, the data source dialog or onboarding, never by
+  default.
+
+A question unanswered for five minutes refuses the call, and Escape refuses
+it; nothing allows it from the keyboard. Every agent statement lands with its result in the source's
 **Agent** console, and an audit log is kept in `<data>/db/mcp-audit.jsonl`.
 
 ## Storage

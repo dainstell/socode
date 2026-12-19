@@ -149,6 +149,7 @@ pub(super) fn card(
     cx: &mut Context<SprintBoardView>,
 ) -> AnyElement {
     let id = card.id.clone();
+    let shown_id = card.display_id();
     let slot = view.slots.entry(id.clone()).or_default().clone();
     let hovered = view.hovered.as_deref() == Some(id.as_str());
     let selected = view.selected.as_deref() == Some(id.as_str());
@@ -239,7 +240,7 @@ pub(super) fn card(
                         .font_family(crate::fonts::mono())
                         .text_size(px(11.))
                         .text_color(content(0.42))
-                        .child(format!("#{id}")),
+                        .child(shown_id),
                 )
                 .child(div().flex_1())
                 .when(linked, |d| {

@@ -7,7 +7,7 @@ use gpui::{
     Animation, AnimationElement, AnimationExt, App, Context, Div, ElementId, EventEmitter,
     FocusHandle, Focusable, FontWeight, Hsla, KeyDownEvent, MouseButton, PromptButton,
     PromptHandle, PromptLevel, PromptResponse, RenderablePromptHandle, Role, SharedString,
-    Stateful, Window, canvas, div, prelude::*, px,
+    Stateful, TextRun, Window, canvas, div, prelude::*, px,
 };
 use std::time::Duration;
 
@@ -18,6 +18,14 @@ const ENTER: Duration = Duration::from_millis(200);
 const RISE: f32 = 6.;
 /// The card's rule, the same 10% hairline as popovers.
 pub(crate) const BORDER: f32 = 0.1;
+const CARD_WIDTH: f32 = 360.;
+const CARD_BORDER: f32 = 1.;
+const CARD_PADDING: f32 = 20.;
+const CARD_CONTENT_WIDTH: f32 = CARD_WIDTH - 2. * CARD_BORDER - 2. * CARD_PADDING;
+const ACTIONS_MARGIN_TOP: f32 = 20.;
+const ACTION_GAP: f32 = 8.;
+const BUTTON_PADDING_X: f32 = 14.;
+const BUTTON_TEXT_SIZE: f32 = 13.;
 
 fn ease_out(t: f32) -> f32 {
     1. - (1. - t).powi(3)
@@ -123,21 +131,21 @@ pub(crate) fn surface(radius: f32) -> impl IntoElement {
 pub(crate) fn card() -> Div {
     div()
         .relative()
-        .w(px(360.))
+        .w(px(CARD_WIDTH))
         .rounded(px(RADIUS))
-        .border_1()
+        .border(px(CARD_BORDER))
         .border_color(content(BORDER))
         .shadow(vec![
             gpui::BoxShadow::new(px(0.), px(24.), black(if is_light() { 0.12 } else { 0.3 }))
                 .blur_radius(px(48.))
                 .spread_radius(px(-12.)),
         ])
-        .child(surface(RADIUS - 1.))
+        .child(surface(RADIUS - CARD_BORDER))
         .text_color(content(1.))
 }
 /// The padded column inside a [`card`].
 pub(crate) fn card_body() -> Div {
-    div().relative().p(px(20.)).flex().flex_col()
+    div().relative().p(px(CARD_PADDING)).flex().flex_col()
 }
 pub(crate) fn title(text: impl Into<SharedString>) -> Div {
     div()
@@ -157,38 +165,69 @@ pub(crate) fn body(text: impl Into<SharedString>) -> Div {
 /// The right-aligned button row closing a dialog.
 pub(crate) fn actions() -> Div {
     div()
-        .mt(px(20.))
+        .mt(px(ACTIONS_MARGIN_TOP))
         .flex()
         .justify_end()
         .items_center()
-        .gap(px(8.))
+        .gap(px(ACTION_GAP))
+}
+/// The full-width button column closing a prompt whose buttons do not fit in one row.
+fn stacked_actions() -> Div {
+    div()
+        .mt(px(ACTIONS_MARGIN_TOP))
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(ACTION_GAP))
 }
 
-fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
-    let label = label.into();
+fn button_shell(id: impl Into<ElementId>, label: SharedString) -> Stateful<Div> {
     div()
         .id(id)
         .role(Role::Button)
-        .aria_label(label.clone())
+        .aria_label(label)
         .flex()
         .flex_shrink_0()
         .items_center()
         .justify_center()
         .h(px(32.))
-        .px(px(14.))
+        .px(px(BUTTON_PADDING_X))
         .rounded(px(9.))
-        .text_size(px(13.))
+        .text_size(px(BUTTON_TEXT_SIZE))
         .whitespace_nowrap()
-        .child(label)
+}
+fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+    let label = label.into();
+    button_shell(id, label.clone()).child(label)
+}
+fn style_ghost(button: Stateful<Div>) -> Stateful<Div> {
+    button
+        .text_color(content(0.6))
+        .hover(|s| s.bg(content(0.07)).text_color(content(1.)))
+}
+fn style_primary(button: Stateful<Div>) -> Stateful<Div> {
+    let mut ink = floating_fill();
+    ink.a = 1.;
+    button
+        .bg(content(0.92))
+        .text_color(ink)
+        .font_weight(FontWeight::MEDIUM)
+        .hover(|s| s.bg(content(0.8)))
+}
+fn style_danger(button: Stateful<Div>) -> Stateful<Div> {
+    button
+        .bg(danger(1.))
+        .text_color(gpui::white())
+        .font_weight(FontWeight::MEDIUM)
+        .hover(|s| s.bg(danger(0.85)))
 }
 /// Quiet text that gains a soft wash on hover, for Cancel and the like.
 pub(crate) fn ghost_button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
 ) -> Stateful<Div> {
-    button(id, label)
-        .text_color(content(0.6))
-        .hover(|s| s.bg(content(0.07)).text_color(content(1.)))
+    style_ghost(button(id, label))
 }
 /// A quiet destructive action, like Delete beside Cancel.
 pub(crate) fn danger_ghost_button(
@@ -204,24 +243,14 @@ pub(crate) fn primary_button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
 ) -> Stateful<Div> {
-    let mut ink = floating_fill();
-    ink.a = 1.;
-    button(id, label)
-        .bg(content(0.92))
-        .text_color(ink)
-        .font_weight(FontWeight::MEDIUM)
-        .hover(|s| s.bg(content(0.8)))
+    style_primary(button(id, label))
 }
 /// A destructive confirmation.
 pub(crate) fn danger_button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
 ) -> Stateful<Div> {
-    button(id, label)
-        .bg(danger(1.))
-        .text_color(gpui::white())
-        .font_weight(FontWeight::MEDIUM)
-        .hover(|s| s.bg(danger(0.85)))
+    style_danger(button(id, label))
 }
 /// Disables a dialog button without changing its size.
 pub(crate) fn disabled(button: Stateful<Div>, disabled: bool) -> Stateful<Div> {
@@ -353,6 +382,76 @@ impl Prompt {
             .iter()
             .any(|word| label.to_lowercase().starts_with(word))
     }
+    fn action_font_weight(
+        &self,
+        ix: usize,
+        default: Option<usize>,
+        base_weight: FontWeight,
+    ) -> FontWeight {
+        if self.actions[ix].is_cancel() || Some(ix) != default {
+            base_weight
+        } else {
+            FontWeight::MEDIUM
+        }
+    }
+    /// Whether every action button fits in one row inside the card's content area.
+    fn actions_fit_in_row(&self, default: Option<usize>, window: &Window) -> bool {
+        let style = window.text_style();
+        let base_font = style.font();
+        let gaps = self.actions.len().saturating_sub(1) as f32 * ACTION_GAP;
+        let buttons_width = self
+            .actions
+            .iter()
+            .enumerate()
+            .fold(px(0.), |sum, (ix, action)| {
+                let label = action.label().clone();
+                let mut font = base_font.clone();
+                font.weight = self.action_font_weight(ix, default, base_font.weight);
+                let run = TextRun {
+                    len: label.len(),
+                    font,
+                    color: style.color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let line = window.text_system().shape_line(
+                    label,
+                    px(BUTTON_TEXT_SIZE),
+                    std::slice::from_ref(&run),
+                    None,
+                );
+                sum + line.width().ceil() + px(2. * BUTTON_PADDING_X)
+            });
+        buttons_width + px(gaps) <= px(CARD_CONTENT_WIDTH)
+    }
+    fn prompt_button(&self, ix: usize, default: Option<usize>, stacked: bool) -> Stateful<Div> {
+        let action = &self.actions[ix];
+        let label = action.label().clone();
+        let id = ("prompt-action", ix);
+        if stacked {
+            let base = button_shell(id, label.clone()).w_full().min_w_0().child(
+                div()
+                    .debug_selector(move || format!("prompt-action-{ix}-label"))
+                    .min_w_0()
+                    .truncate()
+                    .child(label.clone()),
+            );
+            if action.is_cancel() || Some(ix) != default {
+                style_ghost(base)
+            } else if self.destructive(&label) {
+                style_danger(base)
+            } else {
+                style_primary(base)
+            }
+        } else if action.is_cancel() || Some(ix) != default {
+            ghost_button(id, label)
+        } else if self.destructive(&label) {
+            danger_button(id, label)
+        } else {
+            primary_button(id, label)
+        }
+    }
     fn key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let choice = match event.keystroke.key.as_str() {
             "escape" => Some(self.cancel()),
@@ -366,34 +465,43 @@ impl Prompt {
     }
 }
 impl Render for Prompt {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let default = self.default();
-        // Cancel sits on the left; the default answer is the rightmost.
+        let stacked = !self.actions_fit_in_row(default, window);
         let mut order: Vec<usize> = (0..self.actions.len()).collect();
-        order.sort_by_key(|ix| (!self.actions[*ix].is_cancel(), std::cmp::Reverse(*ix)));
+        if stacked {
+            // Default on top, other non-cancel answers in caller order, Cancel last.
+            order.sort_by_key(|ix| (self.actions[*ix].is_cancel(), *ix));
+        } else {
+            // Cancel sits on the left; the default answer is the rightmost.
+            order.sort_by_key(|ix| (!self.actions[*ix].is_cancel(), std::cmp::Reverse(*ix)));
+        }
         let buttons = order.into_iter().map(|ix| {
-            let action = &self.actions[ix];
-            let label = action.label().clone();
-            let id = ("prompt-action", ix);
-            let button = if action.is_cancel() || Some(ix) != default {
-                ghost_button(id, label)
-            } else if self.destructive(&label) {
-                danger_button(id, label)
-            } else {
-                primary_button(id, label)
-            };
-            button
+            self.prompt_button(ix, default, stacked)
+                .debug_selector(move || format!("prompt-action-{ix}"))
                 .cursor_pointer()
                 .on_click(cx.listener(move |_, _, _, cx| cx.emit(PromptResponse(ix))))
         });
+        let action_group = if stacked {
+            stacked_actions().children(buttons)
+        } else {
+            actions().children(buttons)
+        };
         let cancel = self.cancel();
         let card = card().child(
-            card_body()
-                .child(title(self.message.clone()))
-                .when_some(self.detail.clone(), |d, detail| {
-                    d.child(body(detail).mt(px(6.)))
-                })
-                .child(actions().children(buttons)),
+            card_body().child(
+                div()
+                    .debug_selector(|| "prompt-body".into())
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(title(self.message.clone()))
+                    .when_some(self.detail.clone(), |d, detail| {
+                        d.child(body(detail).mt(px(6.)))
+                    })
+                    .child(action_group),
+            ),
         );
         div()
             .size_full()
@@ -449,5 +557,194 @@ mod tests {
         visual.simulate_keystrokes("enter");
         visual.run_until_parked();
         assert_eq!(answer.try_recv(), Ok(Some(0)));
+    }
+
+    const LONG_ACTIONS: [&str; 3] = ["Open in SOCode", "Use Default Browser", "Cancel"];
+
+    fn assert_inside(button: gpui::Bounds<gpui::Pixels>, body: gpui::Bounds<gpui::Pixels>) {
+        assert!(
+            button.left() >= body.left() && button.right() <= body.right(),
+            "button {button:?} overflows content area horizontally {body:?}"
+        );
+        assert!(
+            button.top() >= body.top() && button.bottom() <= body.bottom(),
+            "button {button:?} overflows content area vertically {body:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn long_prompt_buttons_stack_inside_the_card_content_area(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_prompt_builder(prompt_builder));
+        let window = cx.add_window(|_, _| gpui::Empty);
+        let _answer = window
+            .update(cx, |_, window, cx| {
+                window.prompt(
+                    PromptLevel::Info,
+                    "Open web links in SOCode?",
+                    None,
+                    &LONG_ACTIONS,
+                    cx,
+                )
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+
+        let body = visual.debug_bounds("prompt-body").unwrap();
+        let open = visual.debug_bounds("prompt-action-0").unwrap();
+        let browser = visual.debug_bounds("prompt-action-1").unwrap();
+        let cancel = visual.debug_bounds("prompt-action-2").unwrap();
+
+        assert_eq!(body.size.width, px(CARD_CONTENT_WIDTH));
+        for button in [open, browser, cancel] {
+            assert_inside(button, body);
+            assert_eq!(button.left(), body.left());
+            assert_eq!(button.size.width, body.size.width);
+        }
+        assert!(open.top() < browser.top());
+        assert!(browser.top() < cancel.top());
+        assert_eq!(browser.top() - open.bottom(), px(ACTION_GAP));
+        assert_eq!(cancel.top() - browser.bottom(), px(ACTION_GAP));
+    }
+
+    #[gpui::test]
+    fn short_prompt_buttons_stay_in_one_row_inside_the_card(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_prompt_builder(prompt_builder));
+        let window = cx.add_window(|_, _| gpui::Empty);
+        let _answer = window
+            .update(cx, |_, window, cx| {
+                window.prompt(PromptLevel::Info, "Continue?", None, &["OK", "Cancel"], cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+
+        let body = visual.debug_bounds("prompt-body").unwrap();
+        let ok = visual.debug_bounds("prompt-action-0").unwrap();
+        let cancel = visual.debug_bounds("prompt-action-1").unwrap();
+
+        assert_inside(ok, body);
+        assert_inside(cancel, body);
+        assert_eq!(ok.top(), cancel.top());
+        assert!(cancel.right() < ok.left());
+        assert_eq!(ok.left() - cancel.right(), px(ACTION_GAP));
+    }
+
+    #[gpui::test]
+    fn stacked_prompt_answers_match_keys_and_button_clicks(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_prompt_builder(prompt_builder));
+        let window = cx.add_window(|_, _| gpui::Empty);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+
+        let mut answer = window
+            .update(visual, |_, window, cx| {
+                window.prompt(
+                    PromptLevel::Info,
+                    "Open web links in SOCode?",
+                    None,
+                    &LONG_ACTIONS,
+                    cx,
+                )
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.simulate_keystrokes("enter");
+        visual.run_until_parked();
+        assert_eq!(answer.try_recv(), Ok(Some(0)));
+
+        let mut answer = window
+            .update(visual, |_, window, cx| {
+                window.prompt(
+                    PromptLevel::Info,
+                    "Open web links in SOCode?",
+                    None,
+                    &LONG_ACTIONS,
+                    cx,
+                )
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.simulate_keystrokes("escape");
+        visual.run_until_parked();
+        assert_eq!(answer.try_recv(), Ok(Some(2)));
+
+        for (ix, selector) in ["prompt-action-0", "prompt-action-1", "prompt-action-2"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut answer = window
+                .update(visual, |_, window, cx| {
+                    window.prompt(
+                        PromptLevel::Info,
+                        "Open web links in SOCode?",
+                        None,
+                        &LONG_ACTIONS,
+                        cx,
+                    )
+                })
+                .unwrap();
+            visual.run_until_parked();
+            visual.refresh().unwrap();
+            let bounds = visual.debug_bounds(selector).unwrap();
+            visual.simulate_click(bounds.center(), Default::default());
+            visual.run_until_parked();
+            assert_eq!(answer.try_recv(), Ok(Some(ix)));
+        }
+    }
+
+    #[gpui::test]
+    fn oversized_prompt_label_stays_inside_the_card_content_area(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_prompt_builder(prompt_builder));
+        let window = cx.add_window(|_, _| gpui::Empty);
+        let long =
+            "A button label that is far longer than the three hundred and sixty point modal card";
+        let untruncated = window
+            .update(cx, |_, window, _| {
+                let style = window.text_style();
+                let mut font = style.font();
+                font.weight = FontWeight::MEDIUM;
+                let run = TextRun {
+                    len: long.len(),
+                    font,
+                    color: style.color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                window
+                    .text_system()
+                    .shape_line(
+                        long.into(),
+                        px(BUTTON_TEXT_SIZE),
+                        std::slice::from_ref(&run),
+                        None,
+                    )
+                    .width()
+            })
+            .unwrap();
+        let _answer = window
+            .update(cx, |_, window, cx| {
+                window.prompt(PromptLevel::Info, "Confirm?", None, &[long], cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+
+        let body = visual.debug_bounds("prompt-body").unwrap();
+        let button = visual.debug_bounds("prompt-action-0").unwrap();
+        let label = visual.debug_bounds("prompt-action-0-label").unwrap();
+        assert!(untruncated > body.size.width);
+        assert_eq!(body.size.width, px(CARD_CONTENT_WIDTH));
+        assert_inside(button, body);
+        assert_eq!(button.size.width, body.size.width);
+        assert_inside(label, button);
+        assert_eq!(
+            label.size.width,
+            button.size.width - px(2. * BUTTON_PADDING_X)
+        );
+        assert!(label.size.width < untruncated);
     }
 }

@@ -74,6 +74,14 @@ jobs:
           "${tool[@]}" appcast "$notes" > "$RUNNER_TEMP/notes/description.html"
           "${tool[@]}" highlights "$notes" > "$RUNNER_TEMP/notes/highlights.txt"
           "${tool[@]}" body "$notes" > "$RUNNER_TEMP/notes/body.md"
+          # A tour's pictures live on updates.socode.dev; each must be there.
+          for name in $("${tool[@]}" tour-images "$notes"); do
+            url="https://updates.socode.dev/tour/$VERSION/$name.webp"
+            if ! curl -sfI "$url" > /dev/null; then
+              echo "::error::$url is missing; upload the tour's pictures first (scripts/upload-tour-images.sh)."
+              exit 1
+            fi
+          done
           if [[ "$check" == *", critical" ]]; then
             echo "SOCODE_CRITICAL=1" >> "$GITHUB_ENV"
           fi

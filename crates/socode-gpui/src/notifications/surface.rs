@@ -42,7 +42,7 @@ pub(crate) fn glass_frame() -> Div {
         .child(backdrop(12.))
 }
 
-/// Shared shell for the compact cards in the top-right notification stack.
+/// Shared shell for the compact cards in the bottom-right notification stack.
 pub(crate) fn toast_frame() -> Div {
     glass_frame()
         .w_full()

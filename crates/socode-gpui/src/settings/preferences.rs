@@ -117,7 +117,12 @@ pub(crate) struct Preferences {
     // Providers
     pub show_remaining_usage: bool,
     pub mask_emails: bool,
+    /// Agent processes kept running between turns, across conversations
+    /// (Settings → Performance); 0 starts a process for every turn.
     pub idle_agents: u32,
+    /// Minutes an idle agent waits for its conversation's next turn before
+    /// it stops; 0 never stops it for being idle.
+    pub idle_agent_minutes: u32,
     pub claude_hooks: bool,
     /// Start Claude Code with its Chrome integration.
     pub claude_chrome: bool,
@@ -281,6 +286,7 @@ impl Default for Preferences {
             show_remaining_usage: false,
             mask_emails: true,
             idle_agents: 3,
+            idle_agent_minutes: socode_core::provider::DEFAULT_IDLE_MINUTES as u32,
             claude_hooks: true,
             claude_chrome: false,
             code_agents: true,
@@ -434,6 +440,7 @@ impl Preferences {
             monos: false,
             mono_menu_bar_icon: false,
             onboarded: false,
+            idle_agents: 5,
             // A fresh install keeps Automations in the More menu, as its
             // workspace once switched the row off, and Redis there too.
             sidebar_apps: SidebarApp::defaults()

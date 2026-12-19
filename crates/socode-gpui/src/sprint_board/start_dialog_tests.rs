@@ -7,13 +7,17 @@
 use super::*;
 use crate::sprint_board::tests::{Seeded, seed};
 use gpui::{TestAppContext, VisualTestContext, WindowHandle};
-use socode_core::integrations::start::{PeopleChange, StatusChange};
+use socode_core::integrations::{
+    sprint::SprintSource,
+    start::{PeopleChange, StatusChange},
+};
 use std::{cell::RefCell, rc::Rc};
 
 fn setup(seeded: &Seeded, chats: Vec<OpenChat>) -> Setup {
     let project = seeded.project_dir().to_string_lossy().into_owned();
     Setup {
         seed: Seed {
+            provider: Provider::Monday,
             item_id: "1".into(),
             board_id: "201".into(),
             title: "Fix login redirect".into(),
@@ -286,6 +290,7 @@ pub(crate) fn git_repo(dir: &Path) {
 
 fn plan(branch: Option<&str>, folder: Option<&str>) -> StartPlan {
     StartPlan {
+        provider: Provider::Monday,
         item_id: "1".into(),
         board_id: "201".into(),
         chat: ChatTarget::NewChat,
@@ -322,26 +327,26 @@ fn a_plan_asks_for_a_worktree_a_branch_or_nothing() {
 
 #[test]
 fn the_project_binding_the_board_is_where_a_card_starts() {
-    let mut binding = MondayBinding {
+    let mut binding = TrackerBinding {
         board: "201".into(),
         extra_boards: vec!["400".into()],
         ..Default::default()
     };
-    assert!(binds_board(&binding, "201"));
-    assert!(binds_board(&binding, "400"));
-    assert!(!binds_board(&binding, "300"));
+    assert!(binding.works_from("201"));
+    assert!(binding.works_from("400"));
+    assert!(!binding.works_from("300"));
     binding.sprint_source = Some(SprintSource::BoardPerSprint {
         boards: vec!["200".into()],
         workspace: None,
         backlog_board: Some("300".into()),
     });
-    assert!(binds_board(&binding, "200") && binds_board(&binding, "300"));
+    assert!(binding.works_from("200") && binding.works_from("300"));
     binding.sprint_source = Some(SprintSource::DevBoards {
         sprints_board: "10".into(),
         tasks_board: "11".into(),
         sprint_column: "sprint".into(),
     });
-    assert!(binds_board(&binding, "11") && !binds_board(&binding, "300"));
+    assert!(binding.works_from("11") && !binding.works_from("300"));
 
     assert_eq!(pick_project(Some("/a"), Some("/b"), "/c"), "/a");
     assert_eq!(pick_project(None, Some("/b"), "/c"), "/b");

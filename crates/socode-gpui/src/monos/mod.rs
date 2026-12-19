@@ -1069,6 +1069,10 @@ impl Monos {
             self.save(cx);
         }
     }
+    /// Whether the Mono settings panel is open.
+    pub(crate) fn settings_open(&self) -> bool {
+        self.settings.is_some()
+    }
     pub(crate) fn dismiss_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.picker.take().is_some() || self.menu.take().is_some() {
             cx.notify();

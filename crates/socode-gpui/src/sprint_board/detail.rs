@@ -10,9 +10,8 @@ use super::{
 };
 use gpui::{AnyElement, AppContext, Context, Entity, IntoElement, Subscription, Window};
 use socode_core::integrations::{
-    Role as ColumnRole, Tracker, TrackerError,
-    monday::Monday,
-    sprint::{Card, Tag},
+    Role as ColumnRole, TrackerError,
+    sprint::{Card, SprintTracker, Tag},
 };
 
 /// The open drawer.
@@ -42,6 +41,21 @@ impl SprintBoardView {
         cx.notify();
     }
 
+    /// Opens card `id`'s drawer on its delete question.
+    pub(super) fn open_detail_to_delete(
+        &mut self,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_detail(id, window, cx);
+        if let Some(detail) = &self.detail {
+            detail
+                .view
+                .update(cx, |view, cx| view.ask_to_delete(window, cx));
+        }
+    }
+
     fn on_detail_event(
         &mut self,
         _: &Entity<CardDetail>,
@@ -63,7 +77,18 @@ impl SprintBoardView {
                 self.apply_edit(item_id, edit.clone(), cx)
             }
             card_detail::Event::Notice(text) => self.toast(text.clone(), cx),
-            card_detail::Event::Changed { .. } => {}
+            // A rename the drawer made: the board's card follows.
+            card_detail::Event::Changed { card, .. } => {
+                if let Some(data) = self.data.as_mut() {
+                    model::replace_card(&mut data.board, (**card).clone());
+                    cx.notify();
+                }
+            }
+            card_detail::Event::Delete { item_id } => {
+                self.detail = None;
+                self.delete_card(item_id, cx);
+                window.focus(&self.focus, cx);
+            }
         }
     }
 
@@ -150,13 +175,13 @@ impl SprintBoardView {
         }
     }
 
-    /// Edits card `id` with `change` at once and `op` on monday.com.
+    /// Edits card `id` with `change` at once and `op` in the tracker.
     fn edit(
         &mut self,
         id: &str,
         what: &'static str,
         change: impl FnOnce(&mut Card),
-        op: impl FnOnce(&Monday, &Card) -> Result<(), TrackerError> + Send + 'static,
+        op: impl FnOnce(&dyn SprintTracker, &Card) -> Result<(), TrackerError> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
         let Some(old) = self.card(id).cloned() else {
@@ -219,7 +244,7 @@ impl SprintBoardView {
             Undo::Move(moved),
             move |client, _| match label {
                 Some(label) => client.set_status(&board, &item, &column, &label),
-                None => client.change_simple_value(&board, &item, &column, ""),
+                None => client.set_value(&board, &item, &column, ""),
             },
             cx,
         );
@@ -271,7 +296,7 @@ impl SprintBoardView {
                 if status {
                     client.set_status(&card.board_id, &card.id, &column, &label)
                 } else {
-                    client.change_simple_value(&card.board_id, &card.id, &column, &label)
+                    client.set_value(&card.board_id, &card.id, &column, &label)
                 }
             },
             cx,
@@ -292,15 +317,7 @@ impl SprintBoardView {
         self.edit(
             id,
             "Changing the assignees",
-            move |card| {
-                if let Some(ix) = card.people_ids.iter().position(|p| *p == person) {
-                    card.people_ids.remove(ix);
-                    card.people.retain(|n| *n != name);
-                } else {
-                    card.people_ids.push(person);
-                    card.people.push(name);
-                }
-            },
+            move |card| card.toggle_person(&person, &name),
             move |client, card| {
                 client.set_people(&card.board_id, &card.id, &column, &card.people_ids)
             },

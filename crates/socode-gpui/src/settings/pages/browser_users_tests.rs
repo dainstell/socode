@@ -116,8 +116,8 @@ fn a_user_takes_a_color_and_a_name_typed_in_its_row(cx: &mut TestAppContext) {
     let (window, asked) = window(users.clone(), 1, cx);
     let visual = &mut VisualTestContext::from_window(window.into(), cx);
     click(visual, "settings-select-browser-user-tint-user-profile-2");
-    // Teal: the third of the colours.
-    click(visual, "settings-option-browser-user-tint-user-profile-2-2");
+    // Teal: the fourth of the colours.
+    click(visual, "settings-option-browser-user-tint-user-profile-2-3");
     window
         .update(visual, |view, _, cx| {
             let input = view.fields[user_id("browser-user-name", work)].clone();
@@ -178,12 +178,12 @@ fn a_new_user_takes_a_name_and_the_first_free_color(cx: &mut TestAppContext) {
         .unwrap();
     visual.run_until_parked();
     click(visual, "browser-user-add");
-    // Violet and Blue are taken.
+    // Theme and Blue are taken.
     assert_eq!(
         *asked.borrow(),
         [BrowserUserAction::Add {
             name: "Personal".into(),
-            tint: BrowseTint::Teal,
+            tint: BrowseTint::Violet,
             email: None,
         }]
     );
@@ -299,7 +299,7 @@ fn a_new_user_can_come_with_an_email(cx: &mut TestAppContext) {
         *asked.borrow(),
         [BrowserUserAction::Add {
             name: "Personal".into(),
-            tint: BrowseTint::Teal,
+            tint: BrowseTint::Violet,
             email: Some("me@outlook.com".into()),
         }]
     );
@@ -321,6 +321,6 @@ fn without_users_there_is_no_users_group(cx: &mut TestAppContext) {
 #[test]
 fn a_new_user_takes_the_first_color_nobody_has() {
     let users = users();
-    assert_eq!(free_tint(&users), BrowseTint::Teal);
-    assert_eq!(free_tint(&[]), BrowseTint::Violet);
+    assert_eq!(free_tint(&users), BrowseTint::Violet);
+    assert_eq!(free_tint(&[]), BrowseTint::Theme);
 }

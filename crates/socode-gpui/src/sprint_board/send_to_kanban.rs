@@ -39,7 +39,7 @@ impl SendCard {
         Self {
             title: card.title.clone(),
             source: TaskSource {
-                provider: "monday".into(),
+                provider: card.provider.id().into(),
                 item_id: card.id.clone(),
                 board_id: card.board_id.clone(),
                 url: card.url.clone(),

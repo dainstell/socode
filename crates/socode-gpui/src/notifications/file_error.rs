@@ -23,6 +23,9 @@ impl FileActionError {
     pub(crate) fn is_visible(&self) -> bool {
         self.message.is_some()
     }
+    pub(crate) fn message(&self) -> Option<&str> {
+        self.message.as_deref()
+    }
 }
 impl Render for FileActionError {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {

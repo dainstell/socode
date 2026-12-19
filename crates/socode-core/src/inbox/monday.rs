@@ -120,8 +120,8 @@ pub fn monday_board(app: PathBuf, board: &str, refresh: bool) -> Result<BoardSna
 pub fn inbox_boards(followed: &[String], projects: &[PathBuf]) -> Vec<String> {
     let mut boards = followed.to_vec();
     for project in projects {
-        if let Some(binding) = ProjectIntegrations::load(project).monday {
-            boards.push(binding.board);
+        if let Some(binding) = ProjectIntegrations::load(project).binding_of(Provider::Monday) {
+            boards.push(binding.board.clone());
         }
     }
     let mut seen = std::collections::HashSet::new();
@@ -262,7 +262,7 @@ pub fn monday_item_comment(id: String, body: String) -> Result<String, String> {
 mod tests {
     use super::*;
     use crate::integrations::{
-        BoardSchema, Group, MondayBinding, PeopleCell, StatusCell, StatusOption,
+        BoardSchema, Group, PeopleCell, StatusCell, StatusOption, TrackerBinding,
     };
 
     fn snapshot() -> BoardSnapshot {
@@ -349,10 +349,11 @@ mod tests {
     fn the_inbox_follows_chosen_boards_and_those_projects_bind() {
         let project = tempfile::tempdir().unwrap();
         ProjectIntegrations {
-            monday: Some(MondayBinding {
+            monday: Some(TrackerBinding {
                 board: "9".into(),
                 ..Default::default()
             }),
+            ..Default::default()
         }
         .save(project.path())
         .unwrap();

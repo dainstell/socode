@@ -100,20 +100,36 @@ pub struct LinearIssueThread {
 }
 
 pub fn linear_status(app: PathBuf) -> Result<LinearStatus, String> {
+    let token = read_token(&app)?;
+    if let Some(token) = &token {
+        share_token(token);
+    }
     Ok(LinearStatus {
-        connected: read_token(&app)?.is_some(),
+        connected: token.is_some(),
     })
 }
 
 pub fn linear_set_token(app: PathBuf, token: String) -> Result<LinearStatus, String> {
+    use crate::integrations::{forget_token, Provider};
     let trimmed = token.trim().to_string();
     if trimmed.is_empty() {
         delete_token(&app)?;
+        forget_token(Provider::Linear);
         return Ok(LinearStatus { connected: false });
     }
     graphql_with_token(&trimmed, VIEWER_QUERY, json!({}))?;
     write_token(&app, &trimmed)?;
+    share_token(&trimmed);
     Ok(LinearStatus { connected: true })
+}
+
+/// The Sprint board signs in to Linear with the Inbox's key
+/// (`integrations::token`): saved there too, once, when it differs.
+fn share_token(token: &str) {
+    use crate::integrations::{save_token, token as saved, Provider};
+    if saved(Provider::Linear).ok().flatten().as_deref() != Some(token) {
+        let _ = save_token(Provider::Linear, token);
+    }
 }
 
 pub fn linear_list_teams(app: PathBuf) -> Result<Vec<LinearTeam>, String> {

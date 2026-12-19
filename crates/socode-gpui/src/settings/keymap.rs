@@ -194,6 +194,7 @@ fn command(binding: &KeyBinding) -> Option<&'static str> {
         "file_editor::NavigateBack" => "Editor: Back",
         "file_editor::NavigateForward" => "Editor: Forward",
         "file_editor::Replace" => "Editor: Replace",
+        "commit_form::ShowDiff" => "Git: Show Diff",
         "workspace::ZoomIn" | "image_lightbox::ZoomIn" | "browser::ZoomIn" => "View: Zoom In",
         "workspace::ZoomOut" | "image_lightbox::ZoomOut" | "browser::ZoomOut" => "View: Zoom Out",
         "workspace::ResetZoom" | "image_lightbox::ResetZoom" | "browser::ResetZoom" => {

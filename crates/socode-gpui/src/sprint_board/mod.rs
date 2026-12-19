@@ -41,9 +41,9 @@ use gpui::{
     FontWeight, KeyBinding, Subscription, Task, Window, actions, div, prelude::*, px,
 };
 use socode_core::integrations::{
-    Account, BoardSchema, Cache, Container, MondayBinding, Provider, StatusKey, TrackerError,
-    monday::{Monday, Transport},
-    sprint::{self, Card, Sprint, SprintView},
+    self as integrations, Account, BoardSchema, Cache, Container, Provider, StatusCell, StatusKey,
+    TrackerBinding, TrackerError,
+    sprint::{self, Card, Sprint, SprintTracker, SprintView},
     start::CardLinks,
     views::BoardView,
     writeback,
@@ -109,6 +109,8 @@ pub(super) struct Toast {
 pub(super) struct Inputs {
     pub search: gpui::Entity<Input>,
     pub board_query: gpui::Entity<Input>,
+    /// A new card's title, in the lane it is added to.
+    pub new_card: gpui::Entity<Input>,
 }
 
 /// How to put things back when monday.com refuses an edit.
@@ -161,8 +163,17 @@ pub(crate) struct SprintBoardView {
     data_dir: Option<PathBuf>,
     project: Option<PathBuf>,
     prefs: SprintPrefs,
+    /// The tracker the board comes from.
+    provider: Provider,
+    /// The lane (its title) a card is being added to, and whether the
+    /// tracker is making it.
+    pub(super) adding: Option<String>,
+    pub(super) creating: bool,
+    /// Cards made here, kept on the board until the tracker lists them
+    /// (trackers may list a new card a while later), for two minutes at most.
+    made: Vec<(Card, std::time::Instant)>,
     /// The project's binding, or one made from the picked board.
-    binding: Option<MondayBinding>,
+    binding: Option<TrackerBinding>,
     /// The binding comes from the project's settings file.
     bound: bool,
     /// A fetch has said whether there is a binding.
@@ -244,6 +255,7 @@ impl SprintBoardView {
         let inputs = Inputs {
             search: field("Search cards", "Search cards or IDs…", 12., cx),
             board_query: field("Find board", "Find a board…", 13., cx),
+            new_card: field("New card", "Card title, then ↩", 13., cx),
         };
         let subscriptions = vec![
             cx.subscribe(&inputs.search, |this, input, _: &input::Changed, cx| {
@@ -252,6 +264,9 @@ impl SprintBoardView {
             }),
             cx.subscribe(&inputs.board_query, |_, _, _: &input::Changed, cx| {
                 cx.notify()
+            }),
+            cx.subscribe(&inputs.new_card, |this, _, _: &input::Submitted, cx| {
+                this.create_card(cx)
             }),
         ];
         let poll = cx.spawn(async move |this, cx| {
@@ -274,6 +289,10 @@ impl SprintBoardView {
             data_dir: None,
             project: None,
             prefs,
+            provider: FALLBACK_PROVIDER,
+            adding: None,
+            creating: false,
+            made: Vec::new(),
             binding: None,
             bound: false,
             resolved: false,
@@ -460,6 +479,7 @@ impl SprintBoardView {
     }
 
     fn apply(&mut self, loaded: Loaded, live: bool, cx: &mut Context<Self>) {
+        self.provider = loaded.provider;
         self.binding = loaded.binding;
         self.bound = loaded.bound;
         self.resolved = true;
@@ -502,6 +522,7 @@ impl SprintBoardView {
                     Some(data) if self.pending > 0 => data.sprints = view.sprints,
                     _ => self.data = Some(view),
                 }
+                self.keep_made();
             }
             Some(Ok(None)) if live || self.data.is_none() => {
                 self.data = None;
@@ -831,7 +852,7 @@ impl SprintBoardView {
         !self.links.links(id).is_empty()
     }
 
-    /// The board's address on monday.com.
+    /// The board's address in its tracker.
     pub(super) fn board_url(&self) -> Option<String> {
         let data = self.data.as_ref()?;
         let id = &data.board.board_id;
@@ -843,7 +864,7 @@ impl SprintBoardView {
             return Some(url);
         }
         let slug = self.account.as_ref().map(|a| a.slug.as_str())?;
-        (!slug.is_empty()).then(|| format!("https://{slug}.monday.com/boards/{id}"))
+        self.provider.board_url(slug, id)
     }
 
     pub(super) fn board_name(&self) -> String {
@@ -874,13 +895,13 @@ impl SprintBoardView {
         cx.notify();
     }
 
-    /// Runs `op` against monday.com after the board already shows its
+    /// Runs `op` against the tracker after the board already shows its
     /// result; on failure `undo` puts the board back and a note says why.
     pub(super) fn write(
         &mut self,
         what: &'static str,
         undo: Undo,
-        op: impl FnOnce(&Monday, &Cache) -> Result<(), TrackerError> + Send + 'static,
+        op: impl FnOnce(&dyn SprintTracker, &Cache) -> Result<(), TrackerError> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
         let Some(dir) = self.data_dir.clone() else {
@@ -888,9 +909,11 @@ impl SprintBoardView {
             return;
         };
         self.pending += 1;
+        let provider = self.provider;
+        let project = self.project.clone();
         let work = cx.background_executor().spawn(async move {
-            let client = live_client()?;
-            op(&client, &Cache::new(&dir, Provider::Monday))
+            let client = live_client(provider, project.as_deref())?;
+            op(client.as_ref(), &Cache::new(&dir, provider))
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
@@ -909,6 +932,139 @@ impl SprintBoardView {
         })
         .detach();
         cx.notify();
+    }
+
+    /// "+" on lane `lane`: a title field at the lane's top.
+    pub(super) fn start_adding(
+        &mut self,
+        lane: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.data.is_none() {
+            return;
+        }
+        self.adding = Some(lane);
+        self.inputs
+            .new_card
+            .update(cx, |input, cx| input.set_text(String::new(), cx));
+        window.focus(&self.inputs.new_card.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    /// Makes the typed card in the sprint on screen, with the lane's status
+    /// (the "No status" lane sets none), then reads the board again.
+    pub(super) fn create_card(&mut self, cx: &mut Context<Self>) {
+        let title = self.inputs.new_card.read(cx).content.trim().to_owned();
+        let (Some(lane), Some(data), Some(dir)) = (
+            self.adding.clone(),
+            self.data.as_ref(),
+            self.data_dir.clone(),
+        ) else {
+            return;
+        };
+        if title.is_empty() || self.creating {
+            return;
+        }
+        let label = (data.board.lanes.iter())
+            .find(|l| l.title() == lane)
+            .and_then(|l| l.label.clone());
+        let column = data.board.status_column.clone();
+        let made_status = column
+            .clone()
+            .zip(label.clone())
+            .map(|(column, label)| StatusCell {
+                column,
+                label,
+                color: None,
+            });
+        let made_title = title.clone();
+        let source = data.source.clone();
+        let sprint = data.board.sprint.clone();
+        let board = data.board.board_id.clone();
+        let (provider, project) = (self.provider, self.project.clone());
+        self.creating = true;
+        let work = cx.background_executor().spawn(async move {
+            let client = live_client(provider, project.as_deref())?;
+            let status = column.as_deref().zip(label.as_deref());
+            sprint::create_card(
+                client.as_ref(),
+                &Cache::new(&dir, provider),
+                &source,
+                sprint.as_ref(),
+                &title,
+                &board,
+                status,
+            )
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.creating = false;
+                match result {
+                    Ok(id) => {
+                        this.inputs
+                            .new_card
+                            .update(cx, |input, cx| input.set_text(String::new(), cx));
+                        let board = (this.data.as_ref())
+                            .map(|d| d.board.board_id.clone())
+                            .unwrap_or_default();
+                        let card = Card::made(provider, id, board, made_title, made_status);
+                        this.made.push((card, std::time::Instant::now()));
+                        this.keep_made();
+                        this.reload(true, cx);
+                    }
+                    Err(error) => this.toast(format!("The card was not made. {error}"), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Takes card `id` off the board at once and deletes it in the
+    /// tracker; a refusal puts it back with a note.
+    pub(super) fn delete_card(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.made.retain(|(card, _)| card.id != id);
+        let Some(data) = self.data.as_mut() else {
+            return;
+        };
+        let Some(moved) = model::take_card(&mut data.board, id) else {
+            return;
+        };
+        let (board, item) = (moved.card.board_id.clone(), id.to_owned());
+        if self.selected.as_deref() == Some(id) {
+            self.selected = None;
+        }
+        self.write(
+            "Deleting the card",
+            Undo::Move(moved),
+            move |client, _| client.delete_item(&board, &item),
+            cx,
+        );
+    }
+
+    /// Puts the cards made here that the tracker does not list yet at the
+    /// top of their lanes; forgets them once listed, or after two minutes.
+    fn keep_made(&mut self) {
+        const KEEP: Duration = Duration::from_secs(120);
+        let Some(data) = self.data.as_mut() else {
+            return;
+        };
+        let board = &mut data.board;
+        self.made.retain(|(card, at)| {
+            at.elapsed() < KEEP && board.cards().all(|listed| listed.id != card.id)
+        });
+        for (card, _) in &self.made {
+            let label = card.status.as_ref().map(|s| s.label.as_str());
+            let lane = (board.lanes.iter_mut())
+                .position(|l| l.label.as_deref() == label)
+                .or_else(|| board.lanes.iter().position(|l| l.label.is_none()));
+            if let Some(lane) = lane {
+                board.lanes[lane].cards.insert(0, card.clone());
+            }
+        }
     }
 
     pub(super) fn undo(&mut self, undo: Undo) {
@@ -965,10 +1121,18 @@ impl SprintBoardView {
     /// Escape: closes the open menu, else leaves the search (clearing it),
     /// else closes the drawer, else drops the selection.
     fn on_clear(&mut self, _: &Clear, window: &mut Window, cx: &mut Context<Self>) {
+        // A card being added first: its field goes away.
+        if self.adding.take().is_some() {
+            window.focus(&self.focus, cx);
+            cx.notify();
+            return;
+        }
         let searching = self.inputs.search.focus_handle(cx).is_focused(window);
-        // The drawer's own menu first.
+        // The drawer's own menu, or what it edits in place, first.
         if let Some(detail) = self.detail.as_ref()
-            && detail.view.update(cx, |view, cx| view.dismiss_menu(cx))
+            && detail.view.update(cx, |view, cx| {
+                view.dismiss_menu(cx) || view.stop_editing(cx)
+            })
         {
             cx.notify();
             return;
@@ -1120,7 +1284,7 @@ struct Request {
     focus: Option<PickedBoard>,
     sprint: Option<String>,
     refresh: bool,
-    /// Ask monday.com; otherwise the cache alone.
+    /// Ask the tracker; otherwise the cache alone.
     live: bool,
     backlog: bool,
     /// List the account's boards when nothing is bound (the board's
@@ -1131,7 +1295,8 @@ struct Request {
 
 /// What a fetch brought back.
 struct Loaded {
-    binding: Option<MondayBinding>,
+    provider: Provider,
+    binding: Option<TrackerBinding>,
     bound: bool,
     /// Whether a token is saved (live fetches only).
     connected: Option<bool>,
@@ -1146,29 +1311,94 @@ struct Loaded {
     links: CardLinks,
 }
 
-/// A client that never reaches monday.com: every read falls back to the
-/// cache.
-struct Offline;
+/// The tracker a board comes from when no project binding says which: the
+/// board picker's and a note's boards (monday.com, the only one so far).
+pub(crate) const FALLBACK_PROVIDER: Provider = Provider::Monday;
 
-impl Transport for Offline {
-    fn post(&self, _: &str, _: &serde_json::Value) -> Result<(u16, serde_json::Value), String> {
-        Err("offline".into())
+/// The tracker a kanban task's `source.provider` id names.
+pub(crate) fn provider_named(id: &str) -> Option<Provider> {
+    Provider::ALL.into_iter().find(|p| p.id() == id)
+}
+
+/// The icon of `provider`'s brand.
+pub(crate) fn provider_icon(provider: Provider) -> &'static str {
+    match provider {
+        Provider::Monday => "inbox-monday",
+        Provider::Linear => "inbox-linear",
+        Provider::GitHub => "inbox-github",
+        Provider::Jira => "inbox-jira",
     }
 }
 
-pub(super) fn cached_client() -> Monday {
-    Monday::with_transport(String::new(), Box::new(Offline))
+/// Button labels that name the tracker (tooltips take static text).
+pub(crate) struct ProviderLabels {
+    pub refresh: &'static str,
+    pub open_board: &'static str,
+    pub open_card: &'static str,
 }
 
-/// A client with the saved token. Tests never reach the credential store.
-pub(super) fn live_client() -> Result<Monday, TrackerError> {
+pub(crate) fn provider_labels(provider: Provider) -> ProviderLabels {
+    match provider {
+        Provider::Monday => ProviderLabels {
+            refresh: "Refresh from monday.com (⌘R)",
+            open_board: "Open the board in monday.com",
+            open_card: "Open in monday.com",
+        },
+        Provider::Linear => ProviderLabels {
+            refresh: "Refresh from Linear (⌘R)",
+            open_board: "Open the team in Linear",
+            open_card: "Open in Linear",
+        },
+        Provider::GitHub => ProviderLabels {
+            refresh: "Refresh from GitHub (⌘R)",
+            open_board: "Open the project on GitHub",
+            open_card: "Open on GitHub",
+        },
+        Provider::Jira => ProviderLabels {
+            refresh: "Refresh from Jira (⌘R)",
+            open_board: "Open the board in Jira",
+            open_card: "Open in Jira",
+        },
+    }
+}
+
+/// The cards of the sprint `project` works from (its open sprint, or the
+/// whole board), for `@` mentions; `None` when the project binds no tracker
+/// board or it could not be read. Fresh cache answers without a request.
+pub(crate) fn mention_cards(
+    data_dir: &std::path::Path,
+    project: &std::path::Path,
+) -> Option<(Provider, Vec<Card>)> {
+    let (_, config) = writeback::find_config(project)?;
+    let (provider, binding) = config.into_binding()?;
+    if binding.board.is_empty() {
+        return None;
+    }
+    let client = live_client(provider, Some(project)).unwrap_or_else(|_| cached_client(provider));
+    let cache = Cache::new(data_dir, provider);
+    let view = sprint::load(client.as_ref(), &cache, &binding, None, false, today()).ok()??;
+    Some((provider, view.board.cards().cloned().collect()))
+}
+
+/// A client that never goes online: every read falls back to the cache.
+pub(super) fn cached_client(provider: Provider) -> Box<dyn SprintTracker> {
+    integrations::offline(provider)
+}
+
+/// A client with the saved token; for GitHub, `project`'s GitHub account.
+/// Tests never reach the credential store or the network.
+pub(crate) fn live_client(
+    provider: Provider,
+    project: Option<&std::path::Path>,
+) -> Result<Box<dyn SprintTracker>, TrackerError> {
     #[cfg(test)]
     {
+        let _ = (provider, project);
         Err(TrackerError::NotConnected)
     }
     #[cfg(not(test))]
     {
-        Monday::connect()
+        integrations::connect_sprints_in(provider, project)
     }
 }
 
@@ -1178,52 +1408,54 @@ pub(super) fn today() -> NaiveDate {
 
 /// The board shown instead (a monday note's), else the project's binding,
 /// else one for the board picked for it. The project's binding stays when
-/// it works from the focused board.
+/// it works from the focused board. Answers the board's tracker, the
+/// binding and whether it is the project's.
 fn binding_for(
     project: Option<&PathBuf>,
     picked: Option<PickedBoard>,
     focus: Option<PickedBoard>,
-) -> (Option<MondayBinding>, bool) {
+) -> (Provider, Option<TrackerBinding>, bool) {
     let bound = project
         .and_then(|p| writeback::find_config(p))
-        .and_then(|(_, config)| config.monday)
-        .filter(|b| !b.board.is_empty());
+        .and_then(|(_, config)| config.into_binding())
+        .filter(|(_, b)| !b.board.is_empty());
     if let Some(focus) = focus {
-        if let Some(bound) = bound.filter(|b| start_dialog::binds_board(b, &focus.id)) {
-            return (Some(bound), true);
+        if let Some((provider, bound)) = bound.filter(|(_, b)| b.works_from(&focus.id)) {
+            return (provider, Some(bound), true);
         }
-        let binding = MondayBinding {
+        let binding = TrackerBinding {
             board: focus.id,
             board_name: focus.name,
             ..Default::default()
         };
-        return (Some(binding), false);
+        return (FALLBACK_PROVIDER, Some(binding), false);
     }
-    if bound.is_some() {
-        return (bound, true);
+    if let Some((provider, bound)) = bound {
+        return (provider, Some(bound), true);
     }
-    let picked = picked.map(|p| MondayBinding {
+    let picked = picked.map(|p| TrackerBinding {
         board: p.id,
         board_name: p.name,
         ..Default::default()
     });
-    (picked, false)
+    (FALLBACK_PROVIDER, picked, false)
 }
 
 fn fetch(request: Request) -> Loaded {
-    use socode_core::integrations::Tracker;
-    let (binding, bound) = binding_for(request.project.as_ref(), request.picked, request.focus);
-    let cache = Cache::new(&request.dir, Provider::Monday);
+    let (provider, binding, bound) =
+        binding_for(request.project.as_ref(), request.picked, request.focus);
+    let cache = Cache::new(&request.dir, provider);
     let links = CardLinks::load(&request.dir);
     let mut account = cache.account();
     let (client, connected) = if request.live {
-        match live_client() {
+        match live_client(provider, request.project.as_deref()) {
             Ok(client) => (client, Some(true)),
-            Err(_) => (cached_client(), Some(false)),
+            Err(_) => (cached_client(provider), Some(false)),
         }
     } else {
-        (cached_client(), None)
+        (cached_client(provider), None)
     };
+    let client = client.as_ref();
     if connected == Some(true)
         && account.is_none()
         && let Ok(me) = client.me()
@@ -1232,6 +1464,7 @@ fn fetch(request: Request) -> Loaded {
         account = Some(me);
     }
     let mut loaded = Loaded {
+        provider,
         binding: binding.clone(),
         bound,
         connected,
@@ -1246,14 +1479,14 @@ fn fetch(request: Request) -> Loaded {
     let Some(binding) = binding else {
         if request.boards {
             loaded.boards = Some(
-                sprint::board_list(&client, &cache, request.refresh && request.live)
+                sprint::board_list(client, &cache, request.refresh && request.live)
                     .map_err(|e| e.to_string()),
             );
         }
         return loaded;
     };
     let view = sprint::load(
-        &client,
+        client,
         &cache,
         &binding,
         request.sprint.as_deref(),
@@ -1268,7 +1501,7 @@ fn fetch(request: Request) -> Loaded {
         }
         if request.backlog {
             loaded.backlog = Some(backlog_cards(
-                &client,
+                client,
                 &cache,
                 &binding,
                 view,
@@ -1282,13 +1515,13 @@ fn fetch(request: Request) -> Loaded {
 
 /// The backlog's items as cards, or why there are none.
 fn backlog_cards(
-    client: &Monday,
+    client: &dyn SprintTracker,
     cache: &Cache,
-    binding: &MondayBinding,
+    binding: &TrackerBinding,
     view: &SprintView,
     refresh: bool,
 ) -> Result<Vec<Card>, String> {
-    let snapshot = sprint::backlog_items(client, cache, &view.source, refresh)
+    let snapshot = sprint::backlog(client, cache, &view.source, refresh)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "This sprint source has no backlog board yet.".to_owned())?;
     let roles = binding.roles_for(&snapshot.schema);

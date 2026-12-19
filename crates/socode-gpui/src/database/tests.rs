@@ -1717,10 +1717,16 @@ fn imported_sources_are_saved_with_their_passwords_and_agent_access_changes(
             let id = found.id.clone();
             assert_eq!(view.import(vec![(found, None)], cx), 1);
             assert_eq!(view.link_state(&id), LinkState::Idle);
-            view.set_mcp_access(&id, socode_core::db::McpAccess::Write, cx);
+            view.set_mcp_access(&id, socode_core::db::AgentAccess::Write, cx);
             let saved = DataSourceStore::new(dir.path()).load();
             assert_eq!(saved.len(), 1);
             assert_eq!(saved[0].mcp, socode_core::db::McpAccess::Write);
+            // Writes ask first unless "never ask" is picked.
+            assert!(!saved[0].mcp_write_unasked);
+            view.set_mcp_access(&id, socode_core::db::AgentAccess::WriteUnasked, cx);
+            let saved = DataSourceStore::new(dir.path()).load();
+            assert_eq!(saved[0].mcp, socode_core::db::McpAccess::Write);
+            assert!(saved[0].mcp_write_unasked);
             assert_eq!(
                 saved[0].tunnel.as_ref().unwrap().instance,
                 "projects/p/locations/r/clusters/c/instances/i"

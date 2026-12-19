@@ -28,7 +28,7 @@ use gpui::{
 use socode_core::{
     agent::Settings,
     integrations::{
-        self, Provider,
+        self,
         writeback::{self, Outcome, PrEvent},
     },
     provider::{self, Kind, Request},
@@ -111,7 +111,7 @@ pub(crate) struct Changes {
     enabled: bool,
     /// The files, the message and the commit, shared with the Commit window.
     form: Entity<CommitForm>,
-    /// Takes ⌘⌥Z and ⌘⌥A for the picked file once the list is clicked.
+    /// Takes ⌘⌥Z, ⌘⌥A and the Show Diff shortcut for the picked file once the list is clicked.
     list_focus: FocusHandle,
     busy: Option<String>,
     /// The merge in progress, with the branch it brings in when known.
@@ -245,6 +245,14 @@ impl Changes {
             self.cross
                 .update(cx, |cross, cx| cross.set_text_provider(provider, cx));
         }
+    }
+    #[cfg(test)]
+    pub(crate) fn list_focus(&self) -> &FocusHandle {
+        &self.list_focus
+    }
+    #[cfg(test)]
+    pub(crate) fn form(&self) -> &Entity<CommitForm> {
+        &self.form
     }
     fn form_event(
         &mut self,
@@ -427,9 +435,10 @@ impl Changes {
         let cwd = PathBuf::from(&self.cwd);
         let url = pr.url.clone();
         let work = cx.background_executor().spawn(async move {
-            let outcome = writeback::on_pr(&crate::data_dir(), &cwd, &branch, &url, event, || {
-                integrations::connect(Provider::Monday).map_err(|e| e.to_string())
-            });
+            let outcome =
+                writeback::on_pr(&crate::data_dir(), &cwd, &branch, &url, event, |provider| {
+                    integrations::connect(provider).map_err(|e| e.to_string())
+                });
             let project = writeback::find_config(&cwd).map(|(root, _)| root);
             (outcome, project, branch)
         });
@@ -1917,7 +1926,14 @@ impl Render for Changes {
                             .min_h_0()
                             .flex()
                             .flex_col()
+                            .key_context(crate::commit_form::KEY_CONTEXT)
                             .track_focus(&self.list_focus)
+                            .on_action(cx.listener(
+                                |this, _: &crate::commit_form::ShowDiff, window, cx| {
+                                    this.form
+                                        .update(cx, |form, cx| form.show_selected_diff(window, cx));
+                                },
+                            ))
                             .on_mouse_down(
                                 gpui::MouseButton::Left,
                                 cx.listener(|this, _, window, cx| {

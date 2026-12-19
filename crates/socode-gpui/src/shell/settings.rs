@@ -185,6 +185,7 @@ impl Shell {
                 }
                 SettingsEvent::MondayBoards(boards) => this.set_monday_boards(boards.clone(), cx),
                 SettingsEvent::IntegrationsChanged => {
+                    this.sprint_bindings_changed(cx);
                     if let Some(inbox) = &this.inbox {
                         inbox.update(cx, |inbox, cx| inbox.refresh(cx));
                     }
@@ -415,6 +416,9 @@ impl Shell {
         self.keep_visible_idle_agents(cx);
         socode_core::provider::configure_idle_agents(
             self.workspace.preferences.idle_agents as usize,
+        );
+        socode_core::provider::configure_idle_timeout(
+            self.workspace.preferences.idle_agent_minutes as u64,
         );
         socode_core::accounts::set_claude_entrypoint(self.workspace.preferences.claude_entrypoint);
         self.apply_usage_counts();
@@ -741,6 +745,7 @@ mod tests {
             "settings-nav-browser",
             "settings-nav-chat",
             "settings-nav-providers",
+            "settings-nav-performance",
             "settings-nav-mcp",
             "settings-nav-skills",
             "settings-nav-monos",

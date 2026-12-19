@@ -16,6 +16,7 @@ pub(crate) enum Section {
     Browser,
     Chat,
     Providers,
+    Performance,
     Mcp,
     Skills,
     Monos,
@@ -42,6 +43,7 @@ pub(crate) const GROUPS: [(&str, &[Section]); 3] = [
         &[
             Section::Chat,
             Section::Providers,
+            Section::Performance,
             Section::Mcp,
             Section::Skills,
             Section::Monos,
@@ -51,7 +53,7 @@ pub(crate) const GROUPS: [(&str, &[Section]); 3] = [
 ];
 
 impl Section {
-    pub(crate) const ALL: [Section; 14] = [
+    pub(crate) const ALL: [Section; 15] = [
         Section::General,
         Section::Integrations,
         Section::Appearance,
@@ -60,6 +62,7 @@ impl Section {
         Section::Browser,
         Section::Chat,
         Section::Providers,
+        Section::Performance,
         Section::Mcp,
         Section::Skills,
         Section::Monos,
@@ -77,6 +80,7 @@ impl Section {
             Section::Browser => "browser",
             Section::Chat => "chat",
             Section::Providers => "providers",
+            Section::Performance => "performance",
             Section::Mcp => "mcp",
             Section::Skills => "skills",
             Section::Monos => "monos",
@@ -95,6 +99,7 @@ impl Section {
             Section::Browser => "Browser",
             Section::Chat => "Chat",
             Section::Providers => "Providers",
+            Section::Performance => "Performance",
             Section::Mcp => "MCP",
             Section::Skills => "Skills",
             Section::Monos => "Monos",
@@ -129,6 +134,7 @@ impl Section {
             Section::Providers => {
                 "Provider accounts, agent CLIs SOCode can drive, and the model new sessions start with."
             }
+            Section::Performance => "How many agents stay ready between turns, and for how long.",
             Section::Mcp => "Find MCP servers across providers and manage their connections.",
             Section::Skills => {
                 "Discover and manage file skills from project, personal, and harness folders."
@@ -161,6 +167,9 @@ impl Section {
             Section::Providers => {
                 "account sign in login model harness claude codex gemini cli default hooks"
             }
+            Section::Performance => {
+                "speed fast slow faster follow-up warm idle agents process memory ram cpu keep ready timeout stop minutes hours never"
+            }
             Section::Mcp => {
                 "tools servers connections oauth authenticate login claude codex cursor opencode"
             }
@@ -184,6 +193,7 @@ impl Section {
             Section::Browser => "app-window",
             Section::Chat => "message-square",
             Section::Providers => "bot",
+            Section::Performance => "gauge",
             Section::Mcp => "globe",
             Section::Skills => "sparkles",
             Section::Monos => "ghost",
@@ -643,9 +653,15 @@ pub(crate) const INDEX: &[(&str, Section, &str, &str)] = &[
     ),
     (
         "idle-agents",
-        Section::Providers,
+        Section::Performance,
         "Keep idle agents ready",
-        "memory ram cpu performance process warm park background",
+        "memory ram cpu performance speed faster follow-up process warm park background",
+    ),
+    (
+        "idle-agent-timeout",
+        Section::Performance,
+        "Stop idle agents after",
+        "timeout minutes hours never memory performance speed slow first reply warm process restart",
     ),
     (
         "project-notifications",

@@ -11,6 +11,8 @@ pub(crate) struct Binding {
     pub when: &'static str,
     pub fixed: bool,
 }
+const COMMIT_FILE_LIST_WHEN: &str = "Commit file list";
+
 pub(crate) const BINDINGS: &[Binding] = &[
     Binding {
         command: "App: Settings",
@@ -324,6 +326,12 @@ pub(crate) const BINDINGS: &[Binding] = &[
         when: "editorFocus",
         fixed: false,
     },
+    Binding {
+        command: "Git: Show Diff",
+        keys: "⌘D",
+        when: COMMIT_FILE_LIST_WHEN,
+        fixed: false,
+    },
 ];
 pub(super) fn quick_composer_label(p: &Preferences) -> String {
     p.keybindings
@@ -633,8 +641,13 @@ impl SettingsView {
             cx.notify();
             return;
         }
+        let in_commit_list = BINDINGS
+            .iter()
+            .find(|r| r.command == command)
+            .is_some_and(|r| r.when == COMMIT_FILE_LIST_WHEN);
         if let Some(other) = BINDINGS.iter().find(|r| {
             r.command != command
+                && (r.when == COMMIT_FILE_LIST_WHEN) == in_commit_list
                 && (default_shortcuts(r).contains(&shortcut)
                     || self
                         .prefs
@@ -685,4 +698,118 @@ fn default_shortcuts(row: &Binding) -> Vec<String> {
         .into_iter()
         .filter_map(|s| gpui::Keystroke::parse(&s).ok().map(|s| s.unparse()))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::{Section, SettingsContext};
+    use gpui::{Keystroke, TestAppContext};
+
+    fn shortcut_for(key: &str) -> Keystroke {
+        let modifier = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        Keystroke::parse(&format!("{modifier}-{key}")).unwrap()
+    }
+
+    #[gpui::test]
+    fn commit_file_list_bindings_do_not_conflict_with_workspace_bindings(cx: &mut TestAppContext) {
+        let row = BINDINGS
+            .iter()
+            .find(|r| r.command == "Git: Show Diff")
+            .expect("Git: Show Diff must be in BINDINGS");
+        assert_eq!(row.keys, "⌘D");
+        assert_eq!(row.when, "Commit file list");
+        assert!(!row.fixed);
+
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| {
+                    let mut view = SettingsView::new(
+                        Section::Keybindings,
+                        Preferences::default(),
+                        SettingsContext::default(),
+                        cx,
+                    );
+                    view.discovery_task = None;
+                    view.discovery_loading = false;
+                    view
+                })
+            })
+            .unwrap()
+        });
+
+        let split_override = shortcut_for("shift-i");
+        let default_d = shortcut_for("d");
+        let toggle_sidebar = shortcut_for("b");
+
+        window
+            .update(cx, |view, _, cx| {
+                // Move Pane: Split Right away from Cmd+D.
+                view.recording = Some("Pane: Split Right".into());
+                view.record_key(&split_override, cx);
+                assert_eq!(view.recording_error, None);
+                assert_eq!(
+                    view.prefs
+                        .keybindings
+                        .get("Pane: Split Right")
+                        .and_then(|s| s.as_deref()),
+                    Some(split_override.unparse().as_str())
+                );
+
+                // Recording Pane: Split Right's current key on Git: Show Diff succeeds.
+                view.recording = Some("Git: Show Diff".into());
+                view.record_key(&split_override, cx);
+                assert_eq!(view.recording_error, None);
+                assert_eq!(
+                    view.prefs
+                        .keybindings
+                        .get("Git: Show Diff")
+                        .and_then(|s| s.as_deref()),
+                    Some(split_override.unparse().as_str())
+                );
+
+                // Recording Cmd+D back on Git: Show Diff succeeds.
+                view.recording = Some("Git: Show Diff".into());
+                view.record_key(&default_d, cx);
+                assert_eq!(view.recording_error, None);
+                assert_eq!(
+                    view.prefs
+                        .keybindings
+                        .get("Git: Show Diff")
+                        .and_then(|s| s.as_deref()),
+                    Some(default_d.unparse().as_str())
+                );
+
+                // Recording Cmd+D back on Pane: Split Right succeeds despite Git: Show Diff using it.
+                view.recording = Some("Pane: Split Right".into());
+                view.record_key(&default_d, cx);
+                assert_eq!(view.recording_error, None);
+                assert_eq!(
+                    view.prefs
+                        .keybindings
+                        .get("Pane: Split Right")
+                        .and_then(|s| s.as_deref()),
+                    Some(default_d.unparse().as_str())
+                );
+
+                // Non-commit-file-list rows still conflict with each other as before.
+                view.recording = Some("Pane: Split Right".into());
+                view.record_key(&toggle_sidebar, cx);
+                assert_eq!(
+                    view.recording_error.as_deref(),
+                    Some("Already used by App: Toggle Sidebar")
+                );
+
+                // Disabling Git: Show Diff clears its displayed shortcut.
+                view.recording = Some("Git: Show Diff".into());
+                view.record_key(&Keystroke::parse("backspace").unwrap(), cx);
+                assert_eq!(view.prefs.keybindings.get("Git: Show Diff"), Some(&None));
+                assert_eq!(command_shortcut(&view.prefs, "Git: Show Diff"), None);
+            })
+            .unwrap();
+    }
 }

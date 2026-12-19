@@ -70,7 +70,16 @@ impl VisualRuntime {
     }
 
     pub fn render(&mut self) -> Result<Node, String> {
-        self.call("render", None)
+        self.call("render", Call::Plain)
+    }
+
+    /// Renders a feature tour's frame: the render function receives the
+    /// seconds since `step` opened and the step's index.
+    pub fn render_frame(&mut self, time: f64, step: usize) -> Result<Node, String> {
+        if !time.is_finite() || time < 0. {
+            return Err("A frame's time must be a finite number of seconds".into());
+        }
+        self.call("render", Call::Frame(time, step as u32))
     }
 
     /// Dispatch only the current render's handler. Values are checked against the
@@ -88,10 +97,10 @@ impl VisualRuntime {
         if payload.len() > 32 * 1024 {
             return Err("Visual event payload is too large".into());
         }
-        self.call("dispatch", Some((handler, &payload)))
+        self.call("dispatch", Call::Event(handler, &payload))
     }
 
-    fn call(&mut self, method: &str, event: Option<(&str, &str)>) -> Result<Node, String> {
+    fn call(&mut self, method: &str, call: Call<'_>) -> Result<Node, String> {
         if self.stopped {
             return Err("Visual stopped after an execution error; reload it to continue".into());
         }
@@ -101,9 +110,10 @@ impl VisualRuntime {
             let result = (|| -> rquickjs::Result<String> {
                 let controller = self.controller.clone().restore(&ctx)?;
                 let function: Function = controller.get(method)?;
-                match event {
-                    Some((handler, payload)) => function.call((handler, payload)),
-                    None => function.call(()),
+                match call {
+                    Call::Event(handler, payload) => function.call((handler, payload)),
+                    Call::Frame(time, step) => function.call((time, step)),
+                    Call::Plain => function.call(()),
                 }
             })();
             result.map_err(|e| execution_error(&ctx, e, &self.interrupted))
@@ -123,6 +133,13 @@ impl VisualRuntime {
         }
         result
     }
+}
+
+/// The arguments of a call into the program.
+enum Call<'a> {
+    Plain,
+    Frame(f64, u32),
+    Event(&'a str, &'a str),
 }
 
 fn validate_event(node: &Node, id: &str, value: &serde_json::Value) -> Option<Result<(), String>> {

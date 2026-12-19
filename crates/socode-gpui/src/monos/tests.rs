@@ -37,7 +37,9 @@ fn missing_document_uses_error_cards_without_moving_content(cx: &mut TestAppCont
         .window
         .update(visual, |_, w, _| w.viewport_size())
         .unwrap();
-    assert_eq!(error.top(), px(12.));
+    // The stack's corner is bottom right, its minimize toggle under the card.
+    let toggle = visual.debug_bounds("notifications-minimize-row").unwrap();
+    assert_eq!(toggle.top(), error.bottom() + px(8.));
     assert_eq!(error.right(), viewport.width - px(12.));
     assert_eq!(error.size.width, px(360.));
     assert_eq!(visual.debug_bounds("main-pane-frame").unwrap(), body);

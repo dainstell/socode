@@ -213,6 +213,8 @@ impl Shell {
                     self.workspace.normalize_modes();
                 }
                 Change::Notifications(on) => prefs.notifications = on,
+                Change::IdleAgents(agents) => prefs.idle_agents = agents,
+                Change::IdleTimeout(minutes) => prefs.idle_agent_minutes = minutes,
                 Change::ConnectMonday => monday = true,
                 Change::ImportBrowser(pick) => import = Some(pick),
             }

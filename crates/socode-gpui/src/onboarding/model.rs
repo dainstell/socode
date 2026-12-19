@@ -33,6 +33,7 @@ pub(crate) enum Step {
     Welcome,
     Appearance,
     Agents,
+    Performance,
     Projects,
     Setup,
     Connections,
@@ -41,10 +42,11 @@ pub(crate) enum Step {
 }
 
 impl Step {
-    pub(crate) const ALL: [Step; 8] = [
+    pub(crate) const ALL: [Step; 9] = [
         Step::Welcome,
         Step::Appearance,
         Step::Agents,
+        Step::Performance,
         Step::Projects,
         Step::Setup,
         Step::Connections,
@@ -57,6 +59,7 @@ impl Step {
             Step::Welcome => "Welcome",
             Step::Appearance => "Appearance",
             Step::Agents => "Agents",
+            Step::Performance => "Performance",
             Step::Projects => "Projects",
             Step::Setup => "Project setup",
             Step::Connections => "Connections",
@@ -70,6 +73,7 @@ impl Step {
             Step::Welcome => "welcome",
             Step::Appearance => "appearance",
             Step::Agents => "agents",
+            Step::Performance => "performance",
             Step::Projects => "projects",
             Step::Setup => "setup",
             Step::Connections => "connections",
@@ -309,6 +313,11 @@ pub(crate) struct Draft {
     pub notifications: bool,
     pub connect_monday: bool,
     pub import_browser: Option<BrowserPick>,
+    /// Agents kept running between turns (`Preferences::idle_agents`).
+    pub idle_agents: u32,
+    /// Minutes an idle agent waits; 0 is never
+    /// (`Preferences::idle_agent_minutes`).
+    pub idle_agent_minutes: u32,
 }
 
 impl Draft {
@@ -333,6 +342,8 @@ impl Draft {
             notifications: saved.prefs.notifications,
             connect_monday: false,
             import_browser: None,
+            idle_agents: saved.prefs.idle_agents,
+            idle_agent_minutes: saved.prefs.idle_agent_minutes,
         }
     }
 
@@ -415,6 +426,10 @@ pub(crate) enum Change {
     Notifications(bool),
     ConnectMonday,
     ImportBrowser(BrowserPick),
+    /// Agents kept ready between turns.
+    IdleAgents(u32),
+    /// Minutes an idle agent waits; 0 is never.
+    IdleTimeout(u32),
 }
 
 fn theme_label(id: &str) -> String {
@@ -510,6 +525,28 @@ impl Change {
             ),
             Change::ConnectMonday => ("add-01", "Connect monday.com".into()),
             Change::ImportBrowser(pick) => ("add-01", format!("Bring over {}", pick.label)),
+            Change::IdleAgents(0) => (
+                "pencil-edit-02",
+                "No agents kept ready: every turn starts its agent".into(),
+            ),
+            Change::IdleAgents(agents) => (
+                "pencil-edit-02",
+                format!(
+                    "Keep {} ready between turns",
+                    crate::settings::idle_agents_label(*agents)
+                ),
+            ),
+            Change::IdleTimeout(0) => (
+                "pencil-edit-02",
+                "Idle agents wait for their next turn without a time limit".into(),
+            ),
+            Change::IdleTimeout(minutes) => (
+                "pencil-edit-02",
+                format!(
+                    "Idle agents stop after {}",
+                    crate::settings::idle_timeout_label(*minutes)
+                ),
+            ),
         }
     }
 
@@ -638,6 +675,12 @@ pub(crate) fn changes(mode: &Mode, saved: &Saved, draft: &Draft) -> Vec<Change> 
     if draft.notifications != saved.prefs.notifications {
         changes.push(Change::Notifications(draft.notifications));
     }
+    if draft.idle_agents != saved.prefs.idle_agents {
+        changes.push(Change::IdleAgents(draft.idle_agents));
+    }
+    if draft.idle_agent_minutes != saved.prefs.idle_agent_minutes {
+        changes.push(Change::IdleTimeout(draft.idle_agent_minutes));
+    }
     if draft.connect_monday {
         changes.push(Change::ConnectMonday);
     }
@@ -729,6 +772,30 @@ mod tests {
             ]
         );
         assert_eq!(changes[0].line().1, "Add project c to the sidebar");
+    }
+
+    #[test]
+    fn onboard_lists_the_performance_choices_it_changes() {
+        let saved = saved_with(&[]);
+        let mut draft = Draft::from_saved(&saved);
+        assert_eq!(draft.idle_agents, saved.prefs.idle_agents);
+        assert_eq!(draft.idle_agent_minutes, saved.prefs.idle_agent_minutes);
+        draft.idle_agents = 10;
+        draft.idle_agent_minutes = 0;
+        let changes = changes(&Mode::Again, &saved, &draft);
+        assert_eq!(
+            changes,
+            vec![Change::IdleAgents(10), Change::IdleTimeout(0)]
+        );
+        assert_eq!(changes[0].line().1, "Keep 10 agents ready between turns");
+        assert_eq!(
+            changes[1].line().1,
+            "Idle agents wait for their next turn without a time limit"
+        );
+        assert_eq!(
+            Change::IdleTimeout(60).line().1,
+            "Idle agents stop after 1 hour"
+        );
     }
 
     #[test]

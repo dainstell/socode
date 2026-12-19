@@ -765,3 +765,281 @@ fn lanes_reorder_hide_and_reset_and_the_order_is_saved(cx: &mut TestAppContext) 
         })
         .unwrap();
 }
+
+/// A project bound to a Linear team whose issues, cycles and account are
+/// cached: cycle 14 runs now.
+fn seed_linear() -> Seeded {
+    use socode_core::integrations::linear::{COLUMNS, CYCLE_COLUMN};
+    let data = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let cache = Cache::new(data.path(), Provider::Linear);
+    cache
+        .save_account(&Account {
+            id: "u1".into(),
+            name: "Ada Lovelace".into(),
+            slug: "acme".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let mut schema = schema("t1", "Engineering");
+    schema.columns = (COLUMNS.iter())
+        .map(|(id, title, kind)| column(id, title, kind))
+        .chain([column(CYCLE_COLUMN, "Cycle", "board_relation")])
+        .collect();
+    schema.statuses = vec![(
+        "status".into(),
+        vec![
+            option("Todo", "#e2e2e2", false),
+            option("In Progress", "#f2c94c", false),
+            option("Done", "#5e6ad2", true),
+        ],
+    )];
+    schema.status_order = vec!["status".into()];
+    schema.url = Some("https://linear.app/acme/team/ENG/active".into());
+    let issue = |id: &str, title: &str, status: &str, cycle: Option<&str>| WorkItem {
+        provider: Provider::Linear,
+        id: id.into(),
+        board_id: "t1".into(),
+        title: title.into(),
+        url: format!("https://linear.app/acme/issue/{id}"),
+        group: None,
+        statuses: vec![StatusCell {
+            column: "status".into(),
+            label: status.into(),
+            color: None,
+        }],
+        people: vec![PeopleCell {
+            column: "assignee".into(),
+            people: vec!["u1".into()],
+            names: vec!["Ada Lovelace".into()],
+        }],
+        updated_at: None,
+        cells: (cycle.into_iter())
+            .map(|cycle| Cell {
+                column: CYCLE_COLUMN.into(),
+                kind: "board_relation".into(),
+                text: "Cycle 14".into(),
+                ids: vec![cycle.into()],
+            })
+            .chain([Cell {
+                column: "estimate".into(),
+                kind: "numbers".into(),
+                text: "3".into(),
+                ids: vec![],
+            }])
+            .collect(),
+    };
+    cache
+        .save_board(&BoardSnapshot {
+            schema,
+            items: vec![
+                issue("ENG-1", "Fix login redirect", "Todo", Some("c14")),
+                issue("ENG-2", "Export CSV", "In Progress", Some("c14")),
+                issue("ENG-3", "Dark mode", "Todo", None),
+            ],
+            fetched_at: 1,
+            truncated: false,
+        })
+        .unwrap();
+    let today = super::today();
+    let at = |d: NaiveDate| format!("{}T12:00:00Z", d.format("%Y-%m-%d"));
+    cache
+        .save_json(
+            "cycles-t1",
+            &serde_json::json!({ "fetched_at": 1, "cycles": [
+                { "id": "c14", "number": 14, "name": null,
+                  "startsAt": at(today - Duration::days(3)), "endsAt": at(today + Duration::days(10)),
+                  "completedAt": null, "isActive": true }
+            ] }),
+        )
+        .unwrap();
+    let settings = project.path().join(".socode");
+    std::fs::create_dir_all(&settings).unwrap();
+    std::fs::write(
+        settings.join("integrations.json"),
+        r#"{"linear":{"board":"t1","boardName":"Engineering"}}"#,
+    )
+    .unwrap();
+    Seeded { data, project }
+}
+
+#[gpui::test]
+fn a_linear_team_shows_its_cycle_like_any_sprint(cx: &mut TestAppContext) {
+    let seeded = seed_linear();
+    let (window, mut visual) = open(cx);
+    show(window, &mut visual, &seeded, Some(seeded.project_dir()));
+    window
+        .update(&mut visual, |board, _, _| {
+            assert_eq!(board.provider, Provider::Linear);
+            assert!(board.bound);
+            let data = board.data.as_ref().expect("the cached cycle");
+            assert_eq!(data.board.sprint.as_ref().unwrap().name, "Cycle 14");
+            let lanes: Vec<&str> = data.board.lanes.iter().map(|l| l.title()).collect();
+            assert_eq!(lanes, ["Todo", "In Progress", "Done", "No status"]);
+            let cards: Vec<&str> = data.board.cards().map(|c| c.id.as_str()).collect();
+            assert_eq!(cards, ["ENG-1", "ENG-2"]);
+            assert_eq!(data.board.summary.points_total, 6.);
+            assert_eq!(
+                board.board_url().as_deref(),
+                Some("https://linear.app/acme/team/ENG/active")
+            );
+            assert_eq!(board.me(), Some("u1"));
+        })
+        .unwrap();
+    visual.refresh().unwrap();
+    for selector in ["sprint-board", "sprint-offline", "sprint-card-ENG-1"] {
+        assert!(visual.debug_bounds(selector).is_some(), "{selector}");
+    }
+}
+
+#[gpui::test]
+fn plus_on_a_lane_opens_a_title_field_that_makes_the_card(cx: &mut TestAppContext) {
+    let seeded = seed();
+    let (window, mut visual) = open(cx);
+    show(window, &mut visual, &seeded, Some(seeded.project_dir()));
+    visual.refresh().unwrap();
+    assert!(visual.debug_bounds("sprint-new-card").is_none());
+    click(&mut visual, "sprint-lane-add-0");
+    visual.refresh().unwrap();
+    assert!(visual.debug_bounds("sprint-new-card").is_some());
+    window
+        .update(&mut visual, |board, _, _| {
+            assert_eq!(board.adding.as_deref(), Some("To do"))
+        })
+        .unwrap();
+    // Escape takes the field away.
+    visual.simulate_keystrokes("escape");
+    window
+        .update(&mut visual, |board, _, _| assert!(board.adding.is_none()))
+        .unwrap();
+    // Offline (tests never sign in), the tracker refuses and says why.
+    click(&mut visual, "sprint-lane-add-0");
+    // Typed key by key: a space is the title's, not a board shortcut.
+    visual.simulate_keystrokes("f i x space t h e");
+    window
+        .update(&mut visual, |board, _, cx| {
+            assert_eq!(board.inputs.new_card.read(cx).content.as_str(), "fix the");
+            board
+                .inputs
+                .new_card
+                .update(cx, |input, cx| input.set_text(String::new(), cx));
+        })
+        .unwrap();
+    visual.simulate_input("Fix the build");
+    visual.simulate_keystrokes("enter");
+    visual.run_until_parked();
+    window
+        .update(&mut visual, |board, _, _| {
+            assert!(!board.creating);
+            let toast = board.toast.as_ref().expect("a note why").text.clone();
+            assert!(toast.starts_with("The card was not made."), "{toast}");
+            assert_eq!(
+                board.adding.as_deref(),
+                Some("To do"),
+                "the title stays to retry"
+            );
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn a_card_made_here_stays_until_the_tracker_lists_it(cx: &mut TestAppContext) {
+    use socode_core::integrations::sprint::Card;
+    let seeded = seed();
+    let (window, mut visual) = open(cx);
+    show(window, &mut visual, &seeded, Some(seeded.project_dir()));
+    window
+        .update(&mut visual, |board, _, _| {
+            let status = StatusCell {
+                column: "status".into(),
+                label: "To do".into(),
+                color: None,
+            };
+            let card = Card::made(
+                Provider::Monday,
+                "77".into(),
+                "201".into(),
+                "Brand new".into(),
+                Some(status),
+            );
+            board.made.push((card, std::time::Instant::now()));
+            board.keep_made();
+            let lane = &board.data.as_ref().unwrap().board.lanes[0];
+            assert_eq!(lane.title(), "To do");
+            assert_eq!(lane.cards[0].title, "Brand new");
+            assert_eq!(lane.cards[0].display_id(), "#77");
+            // Once listed, it is the tracker's copy alone.
+            board.keep_made();
+            let copies = (board.data.as_ref().unwrap().board.cards())
+                .filter(|c| c.id == "77")
+                .count();
+            assert_eq!(copies, 1);
+            assert!(board.made.is_empty());
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn delete_asks_first_and_a_refusal_puts_the_card_back(cx: &mut TestAppContext) {
+    let seeded = seed();
+    let (window, mut visual) = open(cx);
+    show(window, &mut visual, &seeded, Some(seeded.project_dir()));
+    window
+        .update(&mut visual, |board, window, cx| {
+            board.open_detail_to_delete("1".into(), window, cx)
+        })
+        .unwrap();
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    assert!(
+        visual
+            .debug_bounds("sprint-detail-delete-question")
+            .is_some()
+    );
+    assert!(
+        window
+            .update(&mut visual, |board, _, _| board.card("1").is_some())
+            .unwrap(),
+        "nothing goes before the answer"
+    );
+    click(&mut visual, "sprint-detail-delete-confirm");
+    // Offline (tests never sign in), the tracker refuses: the card comes back.
+    visual.run_until_parked();
+    window
+        .update(&mut visual, |board, _, _| {
+            assert!(board.detail.is_none(), "the drawer closed");
+            assert!(board.card("1").is_some(), "put back");
+            let toast = board.toast.as_ref().expect("a note why").text.clone();
+            assert!(toast.starts_with("Deleting the card failed."), "{toast}");
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn the_title_and_description_edit_in_place(cx: &mut TestAppContext) {
+    let seeded = seed();
+    let (window, mut visual) = open(cx);
+    show(window, &mut visual, &seeded, Some(seeded.project_dir()));
+    window
+        .update(&mut visual, |board, window, cx| {
+            board.open_detail("1".into(), window, cx)
+        })
+        .unwrap();
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    click(&mut visual, "sprint-detail-title");
+    visual.refresh().unwrap();
+    assert!(
+        visual.debug_bounds("sprint-detail-title").is_none(),
+        "a field instead"
+    );
+    // Escape leaves it as it was.
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    assert!(visual.debug_bounds("sprint-detail-title").is_some());
+    assert!(
+        visual.debug_bounds("sprint-detail").is_some(),
+        "the drawer stays open"
+    );
+}

@@ -52,8 +52,25 @@ fn idle() -> &'static Mutex<Vec<Idle>> {
     IDLE.get_or_init(Default::default)
 }
 pub(super) fn configure(limit: usize) {
-    IDLE_LIMIT.store(limit.min(5), Ordering::Relaxed);
+    IDLE_LIMIT.store(limit.min(parked::MAX_IDLE), Ordering::Relaxed);
     thread::spawn(parked::enforce_idle_limit);
+}
+/// Stop the idle servers that waited longer than the idle timeout allows.
+pub(super) fn retire_expired() {
+    let retired = {
+        let mut pool = idle().lock().unwrap_or_else(|e| e.into_inner());
+        let mut retired = Vec::new();
+        let mut index = 0;
+        while index < pool.len() {
+            if parked::expired(pool[index].at) {
+                retired.push(pool.remove(index));
+            } else {
+                index += 1;
+            }
+        }
+        retired
+    };
+    drop(retired);
 }
 pub(super) fn idle_entries() -> Vec<(u32, Instant, Option<i64>)> {
     idle()
@@ -136,23 +153,8 @@ fn park(server: Server, request: &Request, session: String) {
         });
     }
     parked::enforce_idle_limit();
-    thread::spawn(|| {
-        thread::sleep(Duration::from_secs(3 * 60));
-        let retired = {
-            let mut pool = idle().lock().unwrap_or_else(|e| e.into_inner());
-            let mut retired = Vec::new();
-            let mut index = 0;
-            while index < pool.len() {
-                if pool[index].at.elapsed() >= Duration::from_secs(3 * 60) {
-                    retired.push(pool.remove(index));
-                } else {
-                    index += 1;
-                }
-            }
-            retired
-        };
-        drop(retired);
-    });
+    // The pool's watcher stops it once the idle timeout passes.
+    parked::watch();
 }
 fn command(request: &Request) -> Result<Command, String> {
     let mut command = Command::new(&request.binary);
@@ -293,9 +295,7 @@ fn connect(
                 .map(|index| pool.remove(index))
         };
         if let Some(mut found) = found {
-            if found.at.elapsed() < Duration::from_secs(3 * 60)
-                && matches!(found.server.child.try_wait(), Ok(None))
-            {
+            if !parked::expired(found.at) && matches!(found.server.child.try_wait(), Ok(None)) {
                 process::mark_idle(found.server.child.id(), false);
                 return Ok((
                     Client::new(found.server.url.clone(), directory, false, None),

@@ -28,7 +28,6 @@ pub(crate) struct CommitDialog {
     diff_view: Entity<DiffView>,
     /// The file and the list the diff was loaded for.
     loaded: Option<(String, Vec<ChangedFile>)>,
-    diff_request: u64,
     _diff_task: Option<Task<()>>,
     focus: FocusHandle,
     size: DialogResize,
@@ -90,7 +89,6 @@ impl CommitDialog {
             form,
             diff_view,
             loaded: None,
-            diff_request: 0,
             _diff_task: None,
             focus: cx.focus_handle(),
             size: DialogResize::new(&REMEMBERED_SIZE),
@@ -116,46 +114,20 @@ impl CommitDialog {
     /// The selected file against HEAD, in the diff below.
     fn load_diff(&mut self, cx: &mut Context<Self>) {
         let Some((relative, _)) = self.loaded.clone() else {
+            self._diff_task = None;
             self.diff_view
                 .update(cx, |view, cx| view.set_files(vec![], cx));
             return;
         };
-        self.diff_request += 1;
-        let request = self.diff_request;
         let cwd = PathBuf::from(self.form.read(cx).cwd());
         let id: SharedString = format!("commit-{relative}").into();
-        let pending = model(&id, &relative, None);
-        self.diff_view
-            .update(cx, |view, cx| view.set_files(vec![pending], cx));
-        let path = relative.clone();
-        let work = cx.background_executor().spawn(async move {
-            scm::file_diff_head(&cwd, &path).map(|file| {
-                let unified = (!file.binary && !file.too_large).then(|| {
-                    diff::build_unified_file(&file.original, &file.current, diff::CONTEXT_DEFAULT)
-                });
-                (file, unified)
-            })
-        });
-        self._diff_task = Some(cx.spawn(async move |this, cx| {
-            let result = work.await;
-            let _ = this.update(cx, |this, cx| {
-                if this.diff_request != request {
-                    return;
-                }
-                let file = match result {
-                    Ok((file, unified)) => model(&id, &relative, Some((file, unified))),
-                    Err(error) => DiffFile {
-                        empty_message: Some(format!("Couldn’t load diff: {error}")),
-                        ..model(&id, &relative, None)
-                    },
-                };
-                this.diff_view.update(cx, |view, cx| {
-                    view.set_files(vec![file], cx);
-                    view.reveal_file(id.clone(), cx);
-                });
-                cx.notify();
-            });
-        }));
+        self._diff_task = Some(load_head_diff(
+            self.diff_view.clone(),
+            cwd,
+            id,
+            relative,
+            cx,
+        ));
     }
 
     fn key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -181,6 +153,52 @@ impl CommitDialog {
             cx.stop_propagation();
         }
     }
+}
+
+/// One file's diff against HEAD, loaded as a [`DiffFile`].
+pub(crate) fn load_head_diff_file(
+    cwd: &std::path::Path,
+    id: SharedString,
+    relative: &str,
+) -> DiffFile {
+    match scm::file_diff_head(cwd, relative) {
+        Ok(file) => {
+            let unified = (!file.binary && !file.too_large).then(|| {
+                diff::build_unified_file(&file.original, &file.current, diff::CONTEXT_DEFAULT)
+            });
+            model(&id, relative, Some((file, unified)))
+        }
+        Err(error) => DiffFile {
+            empty_message: Some(format!("Couldn’t load diff: {error}")),
+            ..model(&id, relative, None)
+        },
+    }
+}
+
+/// Loads `relative`'s diff against HEAD into `diff_view` off the UI thread.
+/// Shows a loading placeholder right away; dropping the returned [`Task`]
+/// cancels updating `diff_view` if a newer load replaces it.
+pub(crate) fn load_head_diff(
+    diff_view: Entity<DiffView>,
+    cwd: PathBuf,
+    id: SharedString,
+    relative: String,
+    cx: &mut gpui::App,
+) -> Task<()> {
+    let pending = model(&id, &relative, None);
+    diff_view.update(cx, |view, cx| view.set_files(vec![pending], cx));
+    let id_for_work = id.clone();
+    let path = relative.clone();
+    let work = cx
+        .background_executor()
+        .spawn(async move { load_head_diff_file(&cwd, id_for_work, &path) });
+    cx.spawn(async move |cx| {
+        let file = work.await;
+        diff_view.update(cx, |view, cx| {
+            view.set_files(vec![file], cx);
+            view.reveal_file(id, cx);
+        });
+    })
 }
 
 /// The diff pane's model for one file.
@@ -350,6 +368,21 @@ impl Render for CommitDialog {
                                     .py_1()
                                     .text_size(px(13.))
                                     .text_color(content(1.))
+                                    // The box is taller than a short message:
+                                    // a click below the text types at its end.
+                                    .cursor(gpui::CursorStyle::IBeam)
+                                    .on_mouse_down(gpui::MouseButton::Left, {
+                                        let message = message.clone();
+                                        move |event, window, cx| {
+                                            message.update(cx, |message, cx| {
+                                                message.focus_end_outside(
+                                                    event.position,
+                                                    window,
+                                                    cx,
+                                                )
+                                            });
+                                        }
+                                    })
                                     .child(message)
                                     .child(generate),
                             )
@@ -411,11 +444,20 @@ impl Render for CommitDialog {
                 (width, height),
                 cx,
             ));
+        let mut key_context = gpui::KeyContext::default();
+        key_context.add("CommitDialog");
+        key_context.add(crate::commit_form::KEY_CONTEXT);
         div()
             .size_full()
             .child(dialog_resize::drag_listener(cx))
             .track_focus(&self.focus)
-            .key_context("CommitDialog")
+            .key_context(key_context)
+            .on_action(
+                cx.listener(|this, _: &crate::commit_form::ShowDiff, window, cx| {
+                    this.form
+                        .update(cx, |form, cx| form.show_selected_diff(window, cx));
+                }),
+            )
             .on_key_down(cx.listener(Self::key))
             .child(modal::overlay("commit-dialog", card, {
                 let weak = cx.weak_entity();
@@ -622,5 +664,104 @@ mod tests {
             most.size
         );
         *REMEMBERED_SIZE.lock().unwrap() = Default::default();
+    }
+
+    #[gpui::test]
+    fn shared_head_diff_loader_populates_the_dialog_and_handles_special_states(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = crate::commit_form::tests::repo();
+        std::fs::write(dir.path().join("bin.dat"), [0u8, 1, 2, 0, 3]).unwrap();
+        let non_repo = tempfile::tempdir().unwrap();
+
+        let modified = load_head_diff_file(dir.path(), "m".into(), "a.txt");
+        assert!(!modified.binary && !modified.too_large);
+        assert!(modified.empty_message.is_none());
+        assert_eq!((modified.additions, modified.deletions), (1, 1));
+        assert!(!modified.blocks.is_empty());
+
+        let deleted = load_head_diff_file(dir.path(), "d".into(), "b.txt");
+        assert!(!deleted.binary && !deleted.too_large);
+        assert!(deleted.empty_message.is_none());
+        assert_eq!((deleted.additions, deleted.deletions), (0, 1));
+
+        let untracked = load_head_diff_file(dir.path(), "u".into(), "loose.txt");
+        assert!(!untracked.binary && !untracked.too_large);
+        assert!(untracked.empty_message.is_none());
+        assert_eq!((untracked.additions, untracked.deletions), (1, 0));
+
+        let binary = load_head_diff_file(dir.path(), "b".into(), "bin.dat");
+        assert!(binary.binary);
+        assert!(binary.blocks.is_empty());
+
+        let error = load_head_diff_file(non_repo.path(), "e".into(), "missing.txt");
+        assert!(
+            error
+                .empty_message
+                .as_deref()
+                .is_some_and(|m| m.starts_with("Couldn’t load diff:")),
+            "{:?}",
+            error.empty_message
+        );
+
+        // The Commit dialog loads its embedded diff pane through the shared helper.
+        cx.update(input::bind);
+        let cwd = dir.path().to_string_lossy().to_string();
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |window, cx| {
+                open_dialog(cwd, window, cx)
+            })
+            .unwrap()
+        });
+        for _ in 0..5 {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(300));
+            cx.run_until_parked();
+        }
+        window
+            .update(cx, |dialog, _, cx| {
+                let view = dialog.diff_view.read(cx);
+                assert!(view.is_split());
+                assert!(view.allow_split);
+                assert_eq!(view.files().len(), 1);
+                assert_eq!(view.files()[0].path, "a.txt");
+                assert_eq!(
+                    (view.files()[0].additions, view.files()[0].deletions),
+                    (1, 1)
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_click_below_the_message_types_at_its_end(cx: &mut gpui::TestAppContext) {
+        use gpui::VisualTestContext;
+        cx.update(input::bind);
+        let _serial = SIZE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        *REMEMBERED_SIZE.lock().unwrap() = Default::default();
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_string_lossy().to_string();
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |window, cx| {
+                open_dialog(cwd, window, cx)
+            })
+            .unwrap()
+        });
+        let message = window
+            .update(cx, |dialog, _, cx| dialog.form.read(cx).message.clone())
+            .unwrap();
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.update(|_, cx| message.update(cx, |m, cx| m.set_text("abc".into(), cx)));
+        visual.run_until_parked();
+        visual.update(|window, cx| window.blur(cx));
+        visual.run_until_parked();
+        visual.update(|window, cx| assert!(!message.focus_handle(cx).is_focused(window)));
+        let below = visual.debug_bounds("commit-message").unwrap().center();
+        visual.simulate_click(below, Default::default());
+        visual.run_until_parked();
+        visual.update(|window, cx| assert!(message.focus_handle(cx).is_focused(window)));
+        visual.simulate_input("d");
+        visual.run_until_parked();
+        visual.update(|_, cx| assert_eq!(message.read(cx).content.to_string(), "abcd"));
     }
 }

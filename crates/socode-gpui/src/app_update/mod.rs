@@ -96,6 +96,32 @@ pub(crate) struct AppUpdate {
     /// The progress text and bar step last drawn, so a download repaints
     /// only when what it shows changes.
     drawn: (String, u32),
+    /// An offer is out and not installed yet; it outlives Later, so the
+    /// footer's updates chip keeps it until the app restarts on it.
+    waiting: bool,
+    /// The footer chip's Dismiss hid the offer until the next check finds it.
+    footer_dismissed: bool,
+    /// The footer asked to update while the card was closed: the check it
+    /// started downloads as soon as it finds the offer again.
+    accept_on_find: bool,
+}
+
+/// What the footer's updates chip shows for SOCode itself.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum FooterState {
+    /// Out and not downloaded: the row starts the download.
+    Available,
+    Downloading,
+    /// Downloaded: the row restarts into it.
+    Ready,
+    Installing,
+}
+
+/// SOCode's row in the footer's updates menu.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FooterRow {
+    pub version: String,
+    pub state: FooterState,
 }
 
 struct Updater(Entity<AppUpdate>);
@@ -108,6 +134,9 @@ impl AppUpdate {
             phase: Phase::Hidden,
             offer: Offer::default(),
             drawn: (String::new(), 0),
+            waiting: false,
+            footer_dismissed: false,
+            accept_on_find: false,
         }
     }
 
@@ -115,12 +144,68 @@ impl AppUpdate {
         self.phase != Phase::Hidden
     }
 
+    /// SOCode's row for the footer's updates chip, while an offer waits.
+    pub(crate) fn footer_row(&self) -> Option<FooterRow> {
+        if !self.enabled || !self.waiting || self.footer_dismissed {
+            return None;
+        }
+        let state = match self.phase {
+            Phase::Downloading { .. } | Phase::Extracting(_) => FooterState::Downloading,
+            Phase::Available(Stage::NotDownloaded) => FooterState::Available,
+            Phase::Available(_) | Phase::Ready => FooterState::Ready,
+            Phase::Installing => FooterState::Installing,
+            Phase::Hidden | Phase::Checking | Phase::UpToDate | Phase::Failed(_) => {
+                FooterState::Available
+            }
+        };
+        Some(FooterRow {
+            version: self.offer.version.clone(),
+            state,
+        })
+    }
+
+    /// The footer menu's SOCode row: download or restart from the card when
+    /// it is up, else check again, bring the card back and download.
+    pub(crate) fn update_from_footer(&mut self, cx: &mut Context<Self>) {
+        match self.phase {
+            Phase::Available(_) | Phase::Ready if self.offer.info_only => {
+                if let Some(url) = self.offer.notes_url.clone() {
+                    cx.open_url(&url);
+                }
+            }
+            Phase::Available(_) | Phase::Ready => self.accept(cx),
+            Phase::Downloading { .. } | Phase::Extracting(_) | Phase::Installing => {}
+            Phase::Checking => self.accept_on_find = true,
+            Phase::Hidden | Phase::UpToDate | Phase::Failed(_) => {
+                if matches!(self.phase, Phase::UpToDate | Phase::Failed(_)) {
+                    platform::acknowledge();
+                }
+                self.accept_on_find = true;
+                platform::check_now();
+            }
+        }
+    }
+
+    /// The footer chip's Dismiss: the card, if up, stays.
+    pub(crate) fn dismiss_footer(&mut self, cx: &mut Context<Self>) {
+        self.footer_dismissed = true;
+        self.accept_on_find = false;
+        cx.notify();
+    }
+
     fn apply(&mut self, event: DriverEvent, cx: &mut Context<Self>) {
         let phase = match event {
             DriverEvent::Checking => Phase::Checking,
             DriverEvent::Found { offer, stage } => {
                 self.offer = offer;
-                Phase::Available(stage)
+                self.waiting = true;
+                self.footer_dismissed = false;
+                self.phase = Phase::Available(stage);
+                if std::mem::take(&mut self.accept_on_find) && !self.offer.info_only {
+                    self.accept(cx);
+                }
+                cx.notify();
+                return;
             }
             DriverEvent::DownloadStarted => Phase::Downloading {
                 received: 0,
@@ -157,8 +242,13 @@ impl AppUpdate {
             }
             DriverEvent::ReadyToRestart => Phase::Ready,
             DriverEvent::Installing => Phase::Installing,
-            DriverEvent::UpToDate => Phase::UpToDate,
+            DriverEvent::UpToDate => {
+                self.waiting = false;
+                self.accept_on_find = false;
+                Phase::UpToDate
+            }
             DriverEvent::Failed(message) => {
+                self.accept_on_find = false;
                 // Restart hid the app; an install that failed must be seen.
                 if self.phase == Phase::Installing {
                     cx.activate(true);
@@ -707,6 +797,42 @@ mod tests {
         update.read_with(cx, |this, _| assert_eq!(this.phase, Phase::Ready));
         send(DriverEvent::Dismiss, cx);
         update.read_with(cx, |this, _| assert!(!this.is_visible()));
+    }
+
+    #[gpui::test]
+    fn the_footer_keeps_an_offer_put_off(cx: &mut TestAppContext) {
+        let update = cx.new(|_| AppUpdate::new(true));
+        update.update(cx, |this, cx| {
+            assert_eq!(this.footer_row(), None);
+            this.apply(
+                DriverEvent::Found {
+                    offer: offer(false),
+                    stage: Stage::NotDownloaded,
+                },
+                cx,
+            );
+            let row = this.footer_row().expect("an offer waits");
+            assert_eq!(row.version, "0.17.0");
+            assert_eq!(row.state, FooterState::Available);
+            this.later(cx);
+            assert!(!this.is_visible());
+            assert_eq!(
+                this.footer_row().map(|r| r.state),
+                Some(FooterState::Available)
+            );
+            this.dismiss_footer(cx);
+            assert_eq!(this.footer_row(), None);
+            this.apply(
+                DriverEvent::Found {
+                    offer: offer(false),
+                    stage: Stage::Downloaded,
+                },
+                cx,
+            );
+            assert_eq!(this.footer_row().map(|r| r.state), Some(FooterState::Ready));
+            this.apply(DriverEvent::UpToDate, cx);
+            assert_eq!(this.footer_row(), None);
+        });
     }
 
     #[gpui::test]

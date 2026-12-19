@@ -304,6 +304,7 @@ impl Shell {
         add("App", "Reload", "refresh-cw", || Box::new(Reload));
         add("App", "About SOCode", "sparkles", || Box::new(About));
         add("App", "What's New", "sparkles", || Box::new(WhatsNew));
+        add("App", "Feature Tour", "sparkles", || Box::new(FeatureTour));
         add("Window", "Minimize", "minus-sign", || {
             Box::new(MinimizeWindow)
         });

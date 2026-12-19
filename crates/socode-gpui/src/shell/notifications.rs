@@ -53,6 +53,12 @@ pub(super) struct State {
     poll: Option<gpui::Task<()>>,
     /// How many notification mute and resume times had passed at the last poll.
     rule_times_passed: usize,
+    /// The stack folded into one pill by its minimize button.
+    pub minimized: bool,
+    /// The approvals and errors the stack last showed, so a minimized stack
+    /// unfolds for a new one.
+    seen_approvals: HashSet<approvals::InputKey>,
+    seen_errors: Vec<String>,
 }
 
 impl State {
@@ -92,6 +98,9 @@ impl State {
             sounds_enabled_at: 0,
             poll: None,
             rule_times_passed: 0,
+            minimized: false,
+            seen_approvals: HashSet::new(),
+            seen_errors: Vec::new(),
         }
     }
 }
@@ -138,10 +147,11 @@ impl Shell {
 
     pub(super) fn bind_notices(&mut self, cx: &mut Context<Self>) {
         self.bind_linked_activity(cx);
-        // The app's own update card (app_update.rs) shows and hides itself.
+        // The app's own update card (app_update.rs) shows and hides itself;
+        // its offer also joins the footer's updates chip.
         if let Some(update) = crate::app_update::entity(cx) {
             self.observations
-                .push(cx.observe(&update, |_, _, cx| cx.notify()));
+                .push(cx.observe(&update, |this, _, cx| this.harness_updates_changed(cx)));
         }
         self.observations.push(cx.subscribe(
             &self.notification_state.harness,
@@ -916,9 +926,57 @@ impl Shell {
         }));
     }
 
+    /// How many cards the stack holds: one per notice, reminder and approval.
+    fn notice_count(&self, worktrees: usize, mono_error: bool, cx: &App) -> usize {
+        let state = &self.notification_state;
+        let shown = [
+            self.error.is_some(),
+            mono_error,
+            state.file_error.read(cx).is_visible(),
+            state.project_slept.read(cx).is_visible(),
+            state.plugin_notice.read(cx).is_visible(),
+            state.git_notice.read(cx).is_visible(),
+            crate::notifications::tools_notice::visible(cx).is_some(),
+            state.chats_imported.read(cx).is_visible(),
+            state.database_sent.read(cx).is_visible(),
+            state.browser_grab.read(cx).is_visible(),
+            crate::app_update::entity(cx).is_some_and(|update| update.read(cx).is_visible()),
+        ];
+        worktrees
+            + shown.into_iter().filter(|shown| *shown).count()
+            + state.reminders.read(cx).len()
+            + state.approvals.read(cx).len()
+    }
+
+    /// Unfolds a minimized stack for a new approval or error; short notices
+    /// that clear themselves only count in its pill. An empty stack starts
+    /// unfolded again.
+    fn fold_notices(&mut self, count: usize, mono_error: Option<String>, cx: &mut Context<Self>) {
+        let approvals = self.notification_state.approvals.read(cx).keys();
+        let file_error = (self.notification_state.file_error.read(cx).message()).map(str::to_owned);
+        let reminder_error = self.notification_state.reminder_error.clone();
+        let worktree_errors = (self.pending_worktrees.iter()).filter_map(|p| p.error.clone());
+        let errors: Vec<String> = [self.error.clone(), mono_error, file_error, reminder_error]
+            .into_iter()
+            .flatten()
+            .chain(worktree_errors)
+            .collect();
+        let state = &mut self.notification_state;
+        if unfolds(
+            count,
+            &approvals,
+            &state.seen_approvals,
+            &errors,
+            &state.seen_errors,
+        ) {
+            state.minimized = false;
+        }
+        state.seen_approvals = approvals;
+        state.seen_errors = errors;
+    }
+
     pub(super) fn notices_overlay(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let worktree_notices = self.worktree_notices(cx);
-        let state = &self.notification_state;
         let mono_error = self.monos.as_ref().and_then(|monos| {
             monos
                 .read(cx)
@@ -926,18 +984,18 @@ impl Shell {
                 .clone()
                 .map(|message| (monos.clone(), message))
         });
-        let stack = div()
-            .id("notification-stack")
-            .absolute()
-            .top(px(12.))
-            .right(px(12.))
-            .w(px(360.))
-            .max_w(px((self.viewport_width - 24.).max(0.)))
+        let count = self.notice_count(worktree_notices.len(), mono_error.is_some(), cx);
+        let mono_message = mono_error.as_ref().map(|(_, message)| message.to_string());
+        self.fold_notices(count, mono_message, cx);
+        let footer = self.footer_height(cx);
+        let state = &self.notification_state;
+        let minimized = state.minimized;
+        let cards = div()
+            .w_full()
             .flex()
             .flex_col()
             .items_end()
             .gap(px(8.))
-            .child(state.region.probe())
             .when_some(self.error.clone(), |stack, message| {
                 stack.child(errors::card(
                     "app-error",
@@ -1007,8 +1065,34 @@ impl Shell {
                 crate::app_update::entity(cx).filter(|update| update.read(cx).is_visible()),
                 |stack, update| stack.child(update),
             );
-        // Toasts remain actionable above dialogs, including Mono settings.
-        gpui::deferred(stack).with_priority(110).into_any_element()
+        // Bottom right, above the footer, as editors place their toasts.
+        let stack = div()
+            .id("notification-stack")
+            .absolute()
+            .bottom(px(12. + footer))
+            .right(px(12.))
+            .w(px(360.))
+            .max_w(px((self.viewport_width - 24.).max(0.)))
+            .flex()
+            .flex_col()
+            .items_end()
+            .gap(px(8.))
+            .child(state.region.probe())
+            // The toggle sits in the corner, where the pill appears.
+            .when(count > 0 && !minimized, |stack| {
+                stack.child(cards).child(minimize_button(cx))
+            })
+            .when(count > 0 && minimized, |stack| {
+                stack.child(notices_pill(count, cx))
+            });
+        // Toasts stay actionable above dialogs, and above Mono settings while
+        // it is open. Otherwise they sit under menus (40 and up): bottom
+        // right, they meet the menus the footer and composer open upward.
+        let mono_settings = (self.monos.as_ref()).is_some_and(|m| m.read(cx).settings_open());
+        let priority = if mono_settings { 110 } else { 39 };
+        gpui::deferred(stack)
+            .with_priority(priority)
+            .into_any_element()
     }
 }
 
@@ -1316,13 +1400,90 @@ impl Shell {
     }
 }
 
+/// Whether a minimized stack unfolds: it emptied, or an approval or error
+/// it had not shown appeared.
+fn unfolds(
+    count: usize,
+    approvals: &HashSet<approvals::InputKey>,
+    seen_approvals: &HashSet<approvals::InputKey>,
+    errors: &[String],
+    seen_errors: &[String],
+) -> bool {
+    count == 0
+        || !approvals.is_subset(seen_approvals)
+        || errors.iter().any(|e| !seen_errors.contains(e))
+}
+
+/// Folds the stack into its pill.
+fn minimize_button(cx: &mut Context<Shell>) -> impl IntoElement {
+    div()
+        .debug_selector(|| "notifications-minimize-row".into())
+        .relative()
+        .rounded(px(8.))
+        .overflow_hidden()
+        .border_1()
+        .border_color(content(0.1))
+        .occlude()
+        .child(crate::notifications::surface::backdrop(8.))
+        .child(
+            icon_button(
+                "notifications-minimize",
+                "Minimize notifications",
+                "chevron-down",
+            )
+            .debug_selector(|| "notifications-minimize".into())
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.notification_state.minimized = true;
+                cx.notify();
+            })),
+        )
+}
+
+/// What a minimized stack leaves in the corner: a bell and the card count.
+fn notices_pill(count: usize, cx: &mut Context<Shell>) -> impl IntoElement {
+    let label = if count == 1 {
+        "1 notification".to_string()
+    } else {
+        format!("{count} notifications")
+    };
+    div()
+        .id("notifications-expand")
+        .debug_selector(|| "notifications-expand".into())
+        .role(Role::Button)
+        .aria_label(label.clone())
+        .tooltip(tip("Show notifications"))
+        .relative()
+        .h(px(32.))
+        .px(px(12.))
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .rounded(px(16.))
+        .overflow_hidden()
+        .border_1()
+        .border_color(content(0.1))
+        .shadow_lg()
+        .occlude()
+        .text_size(px(12.))
+        .text_color(content(0.85))
+        .hover(|s| s.text_color(content(1.)))
+        .cursor_pointer()
+        .child(crate::notifications::surface::backdrop(16.))
+        .child(icon("bell", 14.))
+        .child(label)
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.notification_state.minimized = false;
+            cx.notify();
+        }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use gpui::{TestAppContext, VisualTestContext};
 
     #[gpui::test]
-    fn error_cards_share_top_right_stack_and_dismiss_independently(cx: &mut TestAppContext) {
+    fn error_cards_share_bottom_right_stack_and_dismiss_independently(cx: &mut TestAppContext) {
         let (window, _, _) = crate::shell::tests::window(cx);
         let visual = &mut VisualTestContext::from_window(window.into(), cx);
         let body = visual.debug_bounds("main-pane-frame").unwrap();
@@ -1340,10 +1501,17 @@ mod tests {
             .unwrap();
         visual.run_until_parked();
         visual.refresh().unwrap();
+        let footer = window
+            .update(visual, |shell, _, cx| shell.footer_height(cx))
+            .unwrap();
         let app = visual.debug_bounds("app-error").unwrap();
         let file = visual.debug_bounds("file-action-error").unwrap();
         let viewport = window.update(visual, |_, w, _| w.viewport_size()).unwrap();
-        assert_eq!(app.top(), px(12.));
+        let bottom = viewport.height - px(12. + footer);
+        let toggle = visual.debug_bounds("notifications-minimize-row").unwrap();
+        assert_eq!(toggle.bottom(), bottom);
+        assert_eq!(toggle.right(), viewport.width - px(12.));
+        assert_eq!(toggle.top(), file.bottom() + px(8.));
         assert_eq!(app.right(), viewport.width - px(12.));
         assert_eq!(app.size.width, px(360.));
         assert_eq!(file.size.width, app.size.width);
@@ -1357,8 +1525,8 @@ mod tests {
         visual.refresh().unwrap();
         assert!(visual.debug_bounds("app-error").is_none());
         assert_eq!(
-            visual.debug_bounds("file-action-error").unwrap().top(),
-            px(12.)
+            visual.debug_bounds("file-action-error").unwrap().bottom(),
+            file.bottom()
         );
 
         visual.simulate_resize(gpui::size(px(300.), px(800.)));
@@ -1378,5 +1546,75 @@ mod tests {
                 assert!(!shell.notification_state.file_error.read(cx).is_visible());
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn minimized_stack_shows_a_pill_and_unfolds_for_a_new_error(cx: &mut TestAppContext) {
+        let (window, _, _) = crate::shell::tests::window(cx);
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        let refresh = |visual: &mut VisualTestContext| {
+            visual.run_until_parked();
+            visual.refresh().unwrap();
+        };
+        assert!(visual.debug_bounds("notifications-minimize").is_none());
+        window
+            .update(visual, |shell, _, cx| {
+                shell.error = Some("Could not save workspace".into());
+                cx.notify();
+            })
+            .unwrap();
+        refresh(visual);
+        let minimize = visual.debug_bounds("notifications-minimize").unwrap();
+        visual.simulate_click(minimize.center(), Default::default());
+        refresh(visual);
+        assert!(visual.debug_bounds("app-error").is_none());
+        let pill = visual.debug_bounds("notifications-expand").unwrap();
+        let viewport = window.update(visual, |_, w, _| w.viewport_size()).unwrap();
+        assert_eq!(pill.right(), viewport.width - px(12.));
+
+        visual.simulate_click(pill.center(), Default::default());
+        refresh(visual);
+        assert!(visual.debug_bounds("app-error").is_some());
+        assert!(visual.debug_bounds("notifications-expand").is_none());
+
+        let minimize = visual.debug_bounds("notifications-minimize").unwrap();
+        visual.simulate_click(minimize.center(), Default::default());
+        refresh(visual);
+        assert!(visual.debug_bounds("app-error").is_none());
+        window
+            .update(visual, |shell, _, cx| {
+                shell.error = Some("Could not save notes".into());
+                cx.notify();
+            })
+            .unwrap();
+        refresh(visual);
+        assert!(visual.debug_bounds("app-error").is_some());
+        window
+            .update(visual, |shell, _, _| {
+                assert!(!shell.notification_state.minimized)
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn a_minimized_stack_unfolds_only_for_new_approvals_and_errors() {
+        let key = |id: &str| approvals::InputKey {
+            session_id: id.into(),
+            kind: approvals::InputKind::Approval,
+            request_id: "1".into(),
+        };
+        let one: HashSet<_> = [key("a")].into();
+        let two: HashSet<_> = [key("a"), key("b")].into();
+        let error = vec!["Could not save".to_string()];
+        // Nothing new: a short notice joining only grows the pill's count.
+        assert!(!unfolds(3, &one, &one, &error, &error));
+        // A second approval while one waits, and one that replaces it.
+        assert!(unfolds(2, &two, &one, &[], &[]));
+        assert!(unfolds(1, &[key("b")].into(), &one, &[], &[]));
+        // An approval answered leaves one already seen.
+        assert!(!unfolds(1, &one, &two, &[], &[]));
+        // A new error, and an empty stack.
+        assert!(unfolds(2, &one, &one, &error, &[]));
+        assert!(unfolds(0, &HashSet::new(), &HashSet::new(), &[], &[]));
     }
 }

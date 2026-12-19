@@ -13,6 +13,7 @@ mod link_routing;
 mod mcp;
 mod monos;
 mod passwords;
+mod performance;
 mod plugins;
 mod providers;
 mod site_permissions;
@@ -31,6 +32,9 @@ pub(super) use integrations::IntegrationsState;
 pub(crate) use keybindings::{command_shortcut, shortcut_label};
 pub(super) use link_routing::LinkDraft;
 pub(super) use passwords::PasswordsState;
+pub(crate) use performance::{
+    IDLE_AGENT_CHOICES, IDLE_TIMEOUT_CHOICES, idle_agents_label, idle_timeout_label,
+};
 
 use super::{Section, SettingsView};
 use gpui::{AnyElement, Context, Window};
@@ -46,6 +50,7 @@ impl SettingsView {
             Section::Browser => self.browser_page(cx),
             Section::Chat => self.chat_page(cx),
             Section::Providers => self.providers_page(cx),
+            Section::Performance => self.performance_page(cx),
             Section::Mcp => self.mcp_page(cx),
             Section::Skills => self.skills_page(cx),
             Section::Monos => self.monos_page(cx),

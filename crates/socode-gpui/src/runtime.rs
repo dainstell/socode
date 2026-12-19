@@ -192,6 +192,11 @@ fn tool_environment(
     if let Ok(environment) = socode_core::db_bridge::environment(session, project, &executable) {
         settings.environment.extend(environment);
     }
+    // The project's sprint, through its Sprint board binding.
+    if let Ok(environment) = socode_core::sprint_bridge::environment(session, project, &executable)
+    {
+        settings.environment.extend(environment);
+    }
     // The code tools, for a session in a local folder: the capability
     // holds the folder it runs in and its project, and opens only those.
     if socode_core::code::bridge::enabled() && cwd != "~" {

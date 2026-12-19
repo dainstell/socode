@@ -40,6 +40,7 @@ mod code_shell;
 mod code_shell_tests;
 mod command_bar;
 mod connect_session;
+mod database_ask;
 mod database_footer;
 mod database_send;
 mod empty_workspace;
@@ -110,7 +111,7 @@ mod title_tabs;
 mod usage_counts;
 mod view_panes;
 mod whats_new;
-pub(crate) use whats_new::WhatsNew;
+pub(crate) use whats_new::{FeatureTour, WhatsNew};
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod window_chrome;
 mod worktree_create;
@@ -828,6 +829,9 @@ pub(crate) struct Shell {
     keep_awake_anchor: AnchorSlot,
     harness_updates_anchor: AnchorSlot,
     db_footer: database_footer::DbFooter,
+    /// Agents' database calls waiting on the user, the first one shown.
+    db_asks: Vec<database_ask::PendingAsk>,
+    db_ask_focus: Option<FocusHandle>,
     git_anchor: AnchorSlot,
     deleting: HashSet<i64>,
     group_writes: Option<gpui::Task<()>>,
@@ -851,6 +855,9 @@ pub(crate) struct Shell {
     inbox: Option<Entity<crate::inbox::Inbox>>,
     /// Sprint mode's board (`crate::sprint_board`), made when first shown.
     sprint_board: Option<sprint_mode::SprintMode>,
+    /// Project path → whether its settings file binds a tracker board, read
+    /// once per project ([`Shell::project_has_sprint_board`]).
+    sprint_bindings: std::cell::RefCell<HashMap<String, bool>>,
     /// The My sprint panel (`crate::sprint_board::my_sprint`), a right
     /// panel tab, made when first shown.
     my_sprint: Option<sprint_mode::MySprintPanel>,
@@ -874,6 +881,9 @@ pub(crate) struct Shell {
     search_panes: HashMap<i64, search::Open>,
     /// The What's New tab's page, made when it is first drawn.
     whats_new_page: Option<whats_new::Page>,
+    /// The open feature tour, and whether its images are being fetched.
+    feature_tour: Option<whats_new::OpenTour>,
+    feature_tour_loading: bool,
     saved_search: Option<(String, socode_core::search::Scope)>,
     order: Vec<i64>,
     pub(crate) workspace: Workspace,
@@ -1262,6 +1272,8 @@ impl Shell {
             keep_awake_anchor: AnchorSlot::default(),
             harness_updates_anchor: AnchorSlot::default(),
             db_footer: Default::default(),
+            db_asks: Vec::new(),
+            db_ask_focus: None,
             git_anchor: AnchorSlot::default(),
             deleting: HashSet::new(),
             group_writes: None,
@@ -1283,6 +1295,7 @@ impl Shell {
             note_count: None,
             inbox: None,
             sprint_board: None,
+            sprint_bindings: Default::default(),
             my_sprint: None,
             start_card: None,
             send_kanban: None,
@@ -1299,6 +1312,8 @@ impl Shell {
             app_search: None,
             search_panes: HashMap::new(),
             whats_new_page: None,
+            feature_tour: None,
+            feature_tour_loading: false,
             saved_search: None,
             order: Vec::new(),
             workspace,
@@ -2425,6 +2440,10 @@ impl Shell {
                     }
                 }
                 crate::changes::ChangesEvent::OpenDiff { cwd, path, staged } => {
+                    // Clicking a file in the Commit panel opens its preview tab
+                    // without taking keyboard focus away from the file list, so
+                    // list shortcuts (Git: Show Diff, ⌘⌥A, ⌘⌥Z) keep targeting it.
+                    let list_focus = window.focused(cx);
                     this.open_review_tab(
                         crate::review::ReviewTab::Changes {
                             cwd: cwd.clone(),
@@ -2435,6 +2454,9 @@ impl Shell {
                         window,
                         cx,
                     );
+                    if let Some(focus) = list_focus {
+                        window.focus(&focus, cx);
+                    }
                 }
             },
         ));
@@ -2538,7 +2560,7 @@ impl Shell {
         })
         .detach();
     }
-    fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.unsaved_files(cx) {
             crate::quit(cx);
             return;
@@ -2564,6 +2586,35 @@ impl Shell {
             });
         })
         .detach();
+    }
+    pub(crate) fn open_path(&mut self, raw: String, window: &mut Window, cx: &mut Context<Self>) {
+        let cwd = self.git.read(cx).project().to_owned();
+        let (path, location) = crate::file_editor::file_location(&raw, &cwd);
+        // A reference like `utils.py` names a file somewhere below the
+        // project, not in its root: look for it before giving up.
+        // Chips in a reply arrive already joined to the project
+        // root, so what counts is a missing path inside it.
+        let loose =
+            std::path::Path::new(&path).starts_with(&cwd) && !std::path::Path::new(&path).exists();
+        // In Browser mode a page (HTML, PDF, an image) opens as a
+        // tab there; any other file in Dev mode's editor, shown.
+        if self.browser_mode() && !loose {
+            // A file a plugin editor opens (a drawing in an
+            // .excalidraw.svg) goes to that editor, not a page.
+            let plugin_edits = cx
+                .try_global::<crate::plugins::Plugins>()
+                .is_some_and(|p| p.editor_for(&path).is_some());
+            if !plugin_edits && let Some(url) = browse_copilot::browsable_file_url(&path) {
+                self.browse_new_tab(Some(url), None, true, window, cx);
+                return;
+            }
+            self.set_mode(crate::modes::AppMode::Dev, window, cx);
+        }
+        if loose {
+            self.open_loose_reference(raw, cwd, window, cx);
+        } else {
+            self.open_file_at(cwd, path, location, window, cx);
+        }
     }
     fn active_review(
         &mut self,
@@ -5916,9 +5967,16 @@ impl Shell {
         let mut events = Vec::new();
         let (label, items, width, style) = self.menu_items(&target, &mut events, window, cx);
         let menu = cx.new(|cx| {
-            Menu::new(label, items, window, cx)
+            let menu = Menu::new(label, items, window, cx)
                 .width(width)
-                .style(style)
+                .style(style);
+            // A source's submenu names the agents' access levels in full
+            // ("Agents: Read & write, never ask").
+            if target == MenuTarget::Databases {
+                menu.submenu_width(280.)
+            } else {
+                menu
+            }
         });
         events.push(
             cx.subscribe_in(&menu, window, |this, _, event: &MenuEvent, window, cx| {
@@ -8095,6 +8153,7 @@ impl Render for Shell {
         self.sync_ui_scale(window, cx);
         crate::code_shell::frame(self, window, cx);
         self.sync_my_sprint(window, cx);
+        self.sync_sprint_mode(window, cx);
         if !self.pending_database_sends.is_empty() {
             let this = cx.entity();
             window.defer(cx, move |window, cx| {
@@ -8537,35 +8596,7 @@ impl Render for Shell {
             )
             .on_action(
                 cx.listener(|this, event: &crate::file_editor::OpenPath, window, cx| {
-                    let cwd = this.git.read(cx).project().to_owned();
-                    let (path, location) = crate::file_editor::file_location(&event.0, &cwd);
-                    // A reference like `utils.py` names a file somewhere below the
-                    // project, not in its root: look for it before giving up.
-                    // Chips in a reply arrive already joined to the project
-                    // root, so what counts is a missing path inside it.
-                    let loose = std::path::Path::new(&path).starts_with(&cwd)
-                        && !std::path::Path::new(&path).exists();
-                    // In Browser mode a page (HTML, PDF, an image) opens as a
-                    // tab there; any other file in Dev mode's editor, shown.
-                    if this.browser_mode() && !loose {
-                        // A file a plugin editor opens (a drawing in an
-                        // .excalidraw.svg) goes to that editor, not a page.
-                        let plugin_edits = cx
-                            .try_global::<crate::plugins::Plugins>()
-                            .is_some_and(|p| p.editor_for(&path).is_some());
-                        if !plugin_edits
-                            && let Some(url) = browse_copilot::browsable_file_url(&path)
-                        {
-                            this.browse_new_tab(Some(url), None, true, window, cx);
-                            return;
-                        }
-                        this.set_mode(crate::modes::AppMode::Dev, window, cx);
-                    }
-                    if loose {
-                        this.open_loose_reference(event.0.clone(), cwd, window, cx);
-                    } else {
-                        this.open_file_at(cwd, path, location, window, cx);
-                    }
+                    this.open_path(event.0.clone(), window, cx);
                 }),
             )
             .on_action(
@@ -8695,6 +8726,9 @@ impl Render for Shell {
             }))
             .on_action(
                 cx.listener(|this, _: &WhatsNew, window, cx| this.open_whats_new(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &FeatureTour, window, cx| this.open_feature_tour(window, cx)),
             )
             .on_action(|_: &About, window, cx| {
                 let detail = format!("Version {}", crate::version());
@@ -9103,8 +9137,11 @@ impl Render for Shell {
             .children(self.pr_conflict_overlay(window))
             .children(self.search_modal(window, cx))
             .children(self.close_session_modal(window, cx))
+            // An agent's call waits on it: over every other dialog.
+            .children(self.database_ask_modal(window, cx))
             .children(self.worktree_modals(window, cx))
             .children(self.clone_modal(window, cx))
+            .children(self.feature_tour_modal(window, cx))
             .children(self.start_card_modal(window, cx))
             .children(self.send_kanban_overlay(cx))
             .children(self.folder_picker_popover(window, cx))

@@ -140,6 +140,7 @@ fn onboard_every_step_draws_and_back_and_skip_move_along(cx: &mut TestAppContext
             Step::Welcome => "onboard-start",
             Step::Appearance => "onboard-step-appearance",
             Step::Agents => "onboard-step-agents",
+            Step::Performance => "onboard-step-performance",
             Step::Projects => "onboard-step-projects",
             Step::Setup => "onboard-step-setup",
             Step::Connections => "onboard-step-connections",
@@ -155,7 +156,36 @@ fn onboard_every_step_draws_and_back_and_skip_move_along(cx: &mut TestAppContext
             assert_eq!(view.step(), Step::Appearance);
             view.next(cx);
             view.next(cx);
+            assert_eq!(view.step(), Step::Performance);
+            view.next(cx);
             assert_eq!(view.step(), Step::Projects);
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn onboard_performance_choices_are_clicked_into_changes(cx: &mut TestAppContext) {
+    let window = window(Mode::Again, cx);
+    let visual = &mut VisualTestContext::from_window(window.into(), cx);
+    window
+        .update(visual, |view, _, cx| view.go(Step::Performance, cx))
+        .unwrap();
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("onboard-step-performance").is_some());
+    for selector in [
+        "onboard-idle-agents-choice-10",
+        "onboard-idle-timeout-choice-0",
+    ] {
+        let bounds = visual.debug_bounds(selector).expect(selector);
+        visual.simulate_click(bounds.center(), Default::default());
+        visual.run_until_parked();
+    }
+    window
+        .update(visual, |view, _, _| {
+            assert_eq!(
+                view.changes(),
+                [Change::IdleAgents(10), Change::IdleTimeout(0)]
+            );
         })
         .unwrap();
 }

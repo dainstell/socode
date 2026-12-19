@@ -19,7 +19,8 @@ pub(crate) use keymap::apply as apply_keybindings;
 pub(crate) use keymap::{builtin_action, reapply as reapply_keybindings};
 pub(crate) use model::Section;
 pub(crate) use pages::{
-    ACCENTS, BrowserUserAction, ImportStatus, command_shortcut, import_browser_profile,
+    ACCENTS, BrowserUserAction, IDLE_AGENT_CHOICES, IDLE_TIMEOUT_CHOICES, ImportStatus,
+    command_shortcut, idle_agents_label, idle_timeout_label, import_browser_profile,
     shortcut_label, swatch,
 };
 pub(crate) use preferences::{

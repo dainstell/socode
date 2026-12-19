@@ -5,9 +5,12 @@
 //! [`Shell::start_sprint_card`], which opens the Start dialog
 //! (`shell/start_card.rs`).
 //!
-//! Without Sprint mode on the mode bar the same view opens as a Dev tab
-//! (`AppView::Sprint`); [`Shell::open_sprint_board`] picks. The My sprint
-//! panel (`sprint_board::my_sprint`) is a right panel tab kept here too.
+//! Sprint mode is the project's: the mode bar shows it only while the
+//! project in front has a sprint board, a binding in its settings file or
+//! a board picked for it, and has not hidden it ([`Shell::bar_modes`]).
+//! Without it the same view opens as a Dev tab (`AppView::Sprint`);
+//! [`Shell::open_sprint_board`] picks. The My sprint panel
+//! (`sprint_board::my_sprint`) is a right panel tab kept here too.
 use super::*;
 use crate::code_shell::panel_tabs::{self, PanelTab};
 use crate::modes::AppMode;
@@ -71,12 +74,100 @@ impl Shell {
         view
     }
 
+    /// Whether `project` has a sprint board: one picked for it, or a
+    /// binding in its settings file (read once per project; Settings →
+    /// Integrations saving one reads it again).
+    pub(super) fn project_has_sprint_board(&self, project: &str) -> bool {
+        if project.is_empty() {
+            return false;
+        }
+        if self.workspace.sprint.boards.contains_key(project) {
+            return true;
+        }
+        if let Some(bound) = self.sprint_bindings.borrow().get(project) {
+            return *bound;
+        }
+        let bound =
+            socode_core::integrations::writeback::find_config(std::path::Path::new(project))
+                .and_then(|(_, config)| config.into_binding())
+                .is_some_and(|(_, binding)| !binding.board.is_empty());
+        (self.sprint_bindings.borrow_mut()).insert(project.to_owned(), bound);
+        bound
+    }
+
+    /// Whether the mode bar shows Sprint for the project in front.
+    pub(super) fn sprint_on_bar(&self) -> bool {
+        let project = &self.workspace.project;
+        self.project_has_sprint_board(project) && !self.workspace.sprint.hidden.contains(project)
+    }
+
+    /// The mode bar's buttons for the project in front, in order.
+    pub(super) fn bar_modes(&self) -> Vec<AppMode> {
+        self.workspace.mode_bar.for_project(self.sprint_on_bar())
+    }
+
+    /// A project's settings file changed: whether projects have a sprint
+    /// board is read again.
+    pub(super) fn sprint_bindings_changed(&mut self, cx: &mut Context<Self>) {
+        self.sprint_bindings.borrow_mut().clear();
+        self.invalidate_chrome(cx);
+        cx.notify();
+    }
+
+    /// Sprint mode on screen for a project without it (another project came
+    /// to the front, or its board went away): the bar's first mode instead.
+    pub(super) fn sync_sprint_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.workspace.mode != AppMode::Sprint || self.sprint_on_bar() {
+            return;
+        }
+        cx.defer_in(window, |this, window, cx| {
+            if this.workspace.mode == AppMode::Sprint && !this.sprint_on_bar() {
+                this.mode_slide = None;
+                let first = this.bar_modes()[0];
+                this.set_mode(first, window, cx);
+            }
+        });
+    }
+
+    /// "Hide Sprint" in the mode menu: for the project in front only.
+    pub(super) fn hide_sprint_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let project = self.workspace.project.clone();
+        if project.is_empty() || !self.workspace.sprint.hidden.insert(project) {
+            return;
+        }
+        self.persist(cx);
+        if self.workspace.mode == AppMode::Sprint {
+            self.mode_slide = None;
+            let first = self.bar_modes()[0];
+            self.set_mode(first, window, cx);
+        }
+    }
+
+    /// "Show Sprint" in the mode menu: back on the bar for the project in
+    /// front, or, without a board, the board's Dev tab to pick one.
+    pub(super) fn show_sprint_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let project = self.workspace.project.clone();
+        self.workspace.sprint.hidden.remove(&project);
+        if !self.workspace.mode_bar.shown.contains(&AppMode::Sprint) {
+            self.workspace.mode_bar.show(AppMode::Sprint);
+        }
+        self.persist(cx);
+        if !self.project_has_sprint_board(&project) {
+            self.open_sprint_board(window, cx);
+        }
+    }
+
     /// The board's choices changed: saved, and the My sprint panel follows
-    /// them. Whether the panel is shown is the shell's own.
+    /// them. Whether the panel is shown, and where Sprint mode is hidden,
+    /// are the shell's own.
     fn sprint_prefs_changed(&mut self, prefs: &sprint_board::SprintPrefs, cx: &mut Context<Self>) {
         let panel = self.workspace.sprint.panel;
+        let hidden = std::mem::take(&mut self.workspace.sprint.hidden);
         self.workspace.sprint = prefs.clone();
         self.workspace.sprint.panel = panel;
+        self.workspace.sprint.hidden = hidden;
+        // A board picked for a project puts Sprint on its bar.
+        self.invalidate_chrome(cx);
         if let Some(open) = &self.my_sprint {
             let prefs = self.workspace.sprint.clone();
             open.view.update(cx, |view, cx| view.set_prefs(prefs, cx));
@@ -84,10 +175,10 @@ impl Shell {
         self.persist(cx);
     }
 
-    /// "Open Sprint board" from anywhere: Sprint mode when the mode bar
-    /// shows it, else the board as a Dev tab of the project in front.
+    /// "Open Sprint board" from anywhere: Sprint mode when the project's
+    /// mode bar shows it, else the board as a Dev tab of the project in front.
     pub(super) fn open_sprint_board(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.workspace.mode_bar.shown.contains(&AppMode::Sprint) {
+        if self.bar_modes().contains(&AppMode::Sprint) {
             self.set_mode(AppMode::Sprint, window, cx);
             return;
         }
@@ -97,7 +188,7 @@ impl Shell {
         self.open_sprint_tab(window, cx);
     }
 
-    /// "Sprint: Refresh": the board and the My sprint panel ask monday.com.
+    /// "Sprint: Refresh": the board and the My sprint panel ask the tracker.
     pub(super) fn refresh_sprint(&mut self, cx: &mut Context<Self>) {
         if let Some(mode) = &self.sprint_board {
             mode.view.update(cx, |board, cx| board.refresh(cx));
@@ -566,7 +657,9 @@ mod tests {
     }
 
     #[gpui::test]
-    fn open_board_is_a_dev_tab_without_the_mode_and_the_mode_with_it(cx: &mut TestAppContext) {
+    fn open_board_is_a_dev_tab_where_sprint_is_hidden_and_the_mode_otherwise(
+        cx: &mut TestAppContext,
+    ) {
         use crate::workspace::{AppView, TitleTab, Workspace};
         cx.update(|cx| cx.set_reduce_motion(true));
         let (window, _, _) = super::super::tests::window(cx);
@@ -577,7 +670,9 @@ mod tests {
             .update(cx, |shell, _, _| {
                 shell.workspace.add_project(&path);
                 shell.workspace.project = path.clone();
-                assert!(!shell.workspace.mode_bar.shown.contains(&AppMode::Sprint));
+                // The project has hidden Sprint from its bar.
+                shell.workspace.sprint.hidden.insert(path.clone());
+                assert!(!shell.bar_modes().contains(&AppMode::Sprint));
             })
             .unwrap();
         cx.run_until_parked();
@@ -628,8 +723,9 @@ mod tests {
             .unwrap();
         // With Sprint on the bar, the command switches to the mode.
         window
-            .update(visual, |shell, _, _| {
-                assert!(shell.workspace.mode_bar.show(AppMode::Sprint));
+            .update(visual, |shell, window, cx| {
+                shell.show_sprint_mode(window, cx);
+                assert!(shell.bar_modes().contains(&AppMode::Sprint));
             })
             .unwrap();
         run_command(window, visual, "Sprint: Open Board");
@@ -701,6 +797,50 @@ mod tests {
                 shell.hide_my_sprint(cx);
                 assert!(!shell.workspace.sprint.panel);
                 assert!(!panel_tabs::is_shown(TAB, cx));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn sprint_is_on_the_bar_of_projects_with_a_board_only(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (window, _, _) = super::super::tests::window(cx);
+        let seeded = crate::sprint_board::tests::seed();
+        let bound = seeded.project_dir().to_string_lossy().into_owned();
+        let plain = tempfile::tempdir().unwrap();
+        let plain = plain.path().to_string_lossy().into_owned();
+        window
+            .update(cx, |shell, window, cx| {
+                shell.workspace.project = plain.clone();
+                assert!(!shell.bar_modes().contains(&AppMode::Sprint));
+                // A project whose settings file binds a board has the mode.
+                shell.workspace.project = bound.clone();
+                assert_eq!(shell.bar_modes().last(), Some(&AppMode::Sprint));
+                shell.set_mode(AppMode::Sprint, window, cx);
+                assert_eq!(shell.workspace.mode, AppMode::Sprint);
+                // Another project in front without a board leaves the mode.
+                shell.workspace.project = plain.clone();
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, window, cx| {
+                assert_eq!(shell.workspace.mode, AppMode::Dev);
+                // A board picked for it puts the mode on its bar.
+                shell.workspace.sprint.boards.insert(
+                    plain.clone(),
+                    crate::sprint_board::model::PickedBoard {
+                        id: "9".into(),
+                        name: "Tasks".into(),
+                    },
+                );
+                assert!(shell.bar_modes().contains(&AppMode::Sprint));
+                // Hiding it is the project's own.
+                shell.hide_sprint_mode(window, cx);
+                assert!(!shell.bar_modes().contains(&AppMode::Sprint));
+                shell.workspace.project = bound.clone();
+                assert!(shell.bar_modes().contains(&AppMode::Sprint));
             })
             .unwrap();
     }

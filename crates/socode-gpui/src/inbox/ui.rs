@@ -427,9 +427,9 @@ impl Inbox {
                     .when(connected.len() < 2, |d| {
                         d.child(div().truncate().child("Add connection"))
                     })
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(cx.listener(|this, _, window, cx| {
                         this.connections_open = !this.connections_open;
-                        this.filters_open = false;
+                        this.close_filters(window, cx);
                         cx.notify();
                     })),
             );
@@ -461,8 +461,12 @@ impl Inbox {
                     .when(self.filters_open || self.filters_active(), |d| {
                         d.bg(content(0.1))
                     })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.filters_open = !this.filters_open;
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.filters_open {
+                            this.close_filters(window, cx);
+                        } else {
+                            this.filters_open = true;
+                        }
                         this.connections_open = false;
                         cx.notify();
                     })),
@@ -2661,6 +2665,16 @@ impl Inbox {
             || (self.state.source == "linear" && !self.state.hidden_linear_teams.is_empty())
             || (self.state.source == "jira" && !self.state.hidden_jira_projects.is_empty())
     }
+    /// Closes the filter menu. Its people search starts empty next time, and
+    /// typing in it goes back to the Inbox rather than to nothing.
+    fn close_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.filters_open = false;
+        if self.author_search.focus_handle(cx).is_focused(window) {
+            window.focus(&self.focus, cx);
+        }
+        self.author_search
+            .update(cx, |input, cx| input.set_text(String::new(), cx));
+    }
     fn filters_changed(&mut self, refetch: bool, cx: &mut Context<Self>) {
         self.save();
         if let Some(item) = self.visible_items(cx).first() {
@@ -2784,16 +2798,30 @@ impl Inbox {
             }
         }
         // Authors of the loaded items, plus any still selected so they can be cleared.
-        let mut authors: std::collections::BTreeSet<String> = self
+        let mut choices: std::collections::BTreeSet<String> = self
             .snapshot
             .items
             .iter()
             .filter(|i| i.provider == self.state.source && !i.author.login.is_empty())
             .map(|i| i.author.login.clone())
             .collect();
-        authors.extend(f.authors.iter().cloned());
-        if !authors.is_empty() {
+        choices.extend(f.authors.iter().cloned());
+        let pinned = self.state.pinned_authors(&self.state.source);
+        if !choices.is_empty() || !pinned.is_empty() {
+            let query = self.author_search.read(cx).content.to_string();
+            let authors = model::author_rows(choices, pinned, &query);
             rows.push(caption("AUTHOR").into_any_element());
+            rows.push(
+                div()
+                    .h(px(28.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(icon("search", 12.).text_color(content(0.4)))
+                    .child(div().flex_1().min_w_0().child(self.author_search.clone()))
+                    .into_any_element(),
+            );
             rows.push(
                 menu_row("inbox-author-any", "Anyone", f.authors.is_empty())
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -2802,10 +2830,54 @@ impl Inbox {
                     }))
                     .into_any_element(),
             );
-            for (ix, login) in authors.into_iter().enumerate() {
-                let checked = f.authors.contains(&login);
+            if authors.is_empty() {
                 rows.push(
-                    menu_row(format!("inbox-author-{ix}"), login.clone(), checked)
+                    div()
+                        .h(px(28.))
+                        .px(px(30.))
+                        .flex()
+                        .items_center()
+                        .text_size(px(12.))
+                        .text_color(content(0.4))
+                        .child("No matches")
+                        .into_any_element(),
+                );
+            }
+            for (login, pin) in authors {
+                let checked = f.authors.contains(&login);
+                let group = SharedString::from(format!("inbox-author-{login}"));
+                let pin_login = login.clone();
+                let tooltip = if pin { "Unpin" } else { "Pin to top" };
+                rows.push(
+                    menu_row(group.clone(), login.clone(), checked)
+                        .group(group.clone())
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("inbox-author-pin-{login}")))
+                                .role(Role::Button)
+                                .aria_label(tooltip)
+                                .tooltip(tip(tooltip))
+                                .size(px(20.))
+                                .flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(4.))
+                                .text_color(content(if pin { 0.6 } else { 0.4 }))
+                                .hover(|s| s.bg(content(0.08)).text_color(content(1.)))
+                                .when(!pin, |d| {
+                                    d.opacity(0.).group_hover(group.clone(), |s| s.opacity(1.))
+                                })
+                                .child(icon("pin", 12.))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let source = this.state.source.clone();
+                                    this.state.toggle_pinned_author(&source, &pin_login);
+                                    // Pins only order the list; nothing to fetch.
+                                    this.save();
+                                    cx.notify();
+                                })),
+                        )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             toggle(&mut this.state.filters.authors, login.clone());
                             this.filters_changed(false, cx);
@@ -2913,9 +2985,9 @@ impl Inbox {
         .width(252.)
         .max_height(620.)
         .padding(4.)
-        .on_dismiss(move |_, cx| {
+        .on_dismiss(move |window, cx| {
             let _ = weak.update(cx, |this, cx| {
-                this.filters_open = false;
+                this.close_filters(window, cx);
                 cx.notify();
             });
         })
@@ -3461,7 +3533,7 @@ impl gpui::Render for Inbox {
             .size_full()
             .flex()
             .flex_col()
-            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" {
                     if this.connect_provider.is_some() && !this.connecting {
                         this.connect_provider = None;
@@ -3472,7 +3544,7 @@ impl gpui::Render for Inbox {
                         || this.project_picker
                         || this.action_menu
                     {
-                        this.filters_open = false;
+                        this.close_filters(window, cx);
                         this.connections_open = false;
                         this.project_picker = false;
                         this.action_menu = false;

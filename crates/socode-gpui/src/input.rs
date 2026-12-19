@@ -714,6 +714,21 @@ impl Input {
     pub(crate) fn selection_dragging(&self) -> bool {
         self.selecting
     }
+    /// Takes the focus with the caret at the end, unless `position` is on the
+    /// text: a click there is the input's own to place.
+    pub(crate) fn focus_end_outside(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.bounds.is_some_and(|b| b.contains(&position)) {
+            return;
+        }
+        window.focus(&self.focus, cx);
+        let end = self.content.len();
+        self.select_range(end..end, cx);
+    }
     pub(crate) fn cursor_anchor(&self) -> Option<Bounds<Pixels>> {
         let bounds = self.bounds?;
         let origin =

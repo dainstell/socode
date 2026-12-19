@@ -111,7 +111,27 @@ pub struct JiraIssueThread {
 
 pub fn jira_status(app: PathBuf) -> Result<JiraStatus, String> {
     let config = read_config(&app)?;
+    if let Some(config) = &config {
+        share_config(config);
+    }
     Ok(status_for(config.as_ref()))
+}
+
+/// The Sprint board signs in to Jira with the Inbox's site, email and
+/// token (`integrations::token`): saved there too, once, when they differ.
+fn share_config(config: &JiraConfig) {
+    use crate::integrations::{save_token, token, Provider};
+    let Ok(shared) = serde_json::to_string(config) else {
+        return;
+    };
+    if token(Provider::Jira).ok().flatten().as_deref() != Some(shared.as_str()) {
+        let _ = save_token(Provider::Jira, &shared);
+    }
+}
+
+/// Jira rich text (a string, or an Atlassian document) as Markdown.
+pub(crate) fn jira_rich_text(value: Option<&Value>) -> String {
+    rich_text(value)
 }
 
 pub fn jira_set_config(
@@ -123,6 +143,7 @@ pub fn jira_set_config(
     let token = token.trim().to_string();
     if token.is_empty() {
         delete_config(&app)?;
+        crate::integrations::forget_token(crate::integrations::Provider::Jira);
         return Ok(status_for(None));
     }
     let email = email.trim().to_string();
@@ -142,6 +163,7 @@ pub fn jira_set_config(
         return Err("Jira did not return the current user".into());
     }
     write_config(&app, &config)?;
+    share_config(&config);
     Ok(status_for(Some(&config)))
 }
 

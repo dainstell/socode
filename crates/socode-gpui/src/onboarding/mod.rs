@@ -1,7 +1,7 @@
 //! Onboard: the modal that sets SOCode up around the user's projects,
 //! floating over the app it sets up. A step rail on the left (Welcome,
-//! Appearance, Agents, Projects, Project setup, Connections, Layout,
-//! Done); every step can be skipped and Back works.
+//! Appearance, Agents, Performance, Projects, Project setup, Connections,
+//! Layout, Done); every step can be skipped and Back works.
 //!
 //! A fresh install opens it instead of listing a folder picked for the
 //! user ([`first_launch`]); the command palette's "Onboard: set up SOCode"
@@ -576,6 +576,7 @@ impl Render for OnboardingView {
             Step::Welcome => unreachable!("drawn above"),
             Step::Appearance => self.appearance_step(cx),
             Step::Agents => self.agents_step(cx),
+            Step::Performance => self.performance_step(cx),
             Step::Projects => self.projects_step(cx),
             Step::Setup => self.setup_step(window, cx),
             Step::Connections => self.connections_step(cx),

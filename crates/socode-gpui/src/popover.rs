@@ -1116,6 +1116,10 @@ impl Menu {
     pub(crate) fn surface_region(&self) -> AnchorSlot {
         self.surface.clone()
     }
+    #[cfg(test)]
+    pub(crate) fn items(&self) -> &[MenuItem] {
+        &self.items
+    }
     pub(crate) fn new(
         label: impl Into<SharedString>,
         items: Vec<MenuItem>,

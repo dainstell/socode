@@ -7,7 +7,8 @@ use gpui::{
 };
 use serde_json::{Value, json};
 use socode_core::visual::{
-    Camera, Node, SceneObject, Shape, TextSize, ThemeColor, VisualDocument, VisualRuntime,
+    Camera, LabelAlign, LabelWeight, Node, SceneObject, Shape, TextSize, ThemeColor,
+    VisualDocument, VisualRuntime,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -63,7 +64,7 @@ struct SceneCache {
     projection: Rc<scene::Projection>,
 }
 
-fn color(token: &ThemeColor) -> Hsla {
+pub(crate) fn color(token: &ThemeColor) -> Hsla {
     // Semantic hues need darker variants when the interface uses dark ink.
     let light_surface = content(1.).l < 0.5;
     let hue = |dark, light| gpui::rgb(if light_surface { light } else { dark }).into();
@@ -104,6 +105,7 @@ fn color(token: &ThemeColor) -> Hsla {
         ThemeColor::Series4 => series(0xfea247, 0xd96700),
         ThemeColor::Series5 => series(0xfa78b2, 0xd12c80),
         ThemeColor::Series6 => series(0x3faff3, 0x0077d7),
+        ThemeColor::Surface => crate::theme::background_base(),
     }
 }
 fn control(id: impl Into<SharedString>) -> Stateful<Div> {
@@ -356,7 +358,7 @@ impl VisualView {
                 };
                 let tint = if matches!(
                     token,
-                    ThemeColor::Ink | ThemeColor::Muted | ThemeColor::Faint
+                    ThemeColor::Ink | ThemeColor::Muted | ThemeColor::Faint | ThemeColor::Surface
                 ) {
                     accent_color()
                 } else {
@@ -1227,34 +1229,188 @@ fn paint_path(
         window.paint_path(path, color);
     }
 }
+/// A canvas label at `at` (its top-left in canvas units, already placed),
+/// `size` in points, on a pill when `background` is set.
+#[allow(clippy::too_many_arguments)]
 fn paint_label(
-    text: String,
+    text: &str,
     at: Point<Pixels>,
-    token: &ThemeColor,
-    font_size: f32,
+    size: f32,
+    weight: LabelWeight,
+    align: LabelAlign,
+    ink: Hsla,
+    background: Option<Hsla>,
     window: &mut Window,
     cx: &mut gpui::App,
 ) {
-    let style = window.text_style();
+    let mut font = window.text_style().font();
+    font.weight = match weight {
+        LabelWeight::Regular => FontWeight::NORMAL,
+        LabelWeight::Medium => FontWeight::MEDIUM,
+        LabelWeight::Semibold => FontWeight::SEMIBOLD,
+        LabelWeight::Bold => FontWeight::BOLD,
+    };
     let run = gpui::TextRun {
         len: text.len(),
-        font: style.font(),
-        color: color(token),
+        font,
+        color: ink,
         background_color: None,
         underline: None,
         strikethrough: None,
     };
     let line = window
         .text_system()
-        .shape_line(text.into(), px(font_size), &[run], None);
+        .shape_line(text.to_owned().into(), px(size), &[run], None);
+    let pad = if background.is_some() {
+        size * 0.75
+    } else {
+        0.
+    };
+    let width = line.width.as_f32();
+    let left = match align {
+        LabelAlign::Left => at.x.as_f32(),
+        LabelAlign::Center => at.x.as_f32() - width / 2. - pad,
+        LabelAlign::Right => at.x.as_f32() - width - pad * 2.,
+    };
+    if let Some(background) = background {
+        let height = size * 1.9;
+        window.paint_quad(
+            fill(
+                Bounds::new(
+                    point(px(left), at.y - px(size * 0.25)),
+                    size_of(width + pad * 2., height),
+                ),
+                background,
+            )
+            .corner_radii(px(height / 2.)),
+        );
+    }
     let _ = line.paint(
-        at,
-        px(font_size * 1.4),
+        point(px(left + pad), at.y),
+        px(size * 1.4),
         gpui::TextAlign::Left,
         None,
         window,
         cx,
     );
+}
+fn size_of(width: f32, height: f32) -> gpui::Size<Pixels> {
+    size(px(width), px(height))
+}
+fn faded(token: &ThemeColor, opacity: f32) -> Hsla {
+    let mut c = color(token);
+    c.a *= opacity.clamp(0., 1.);
+    c
+}
+/// Paints canvas shapes from `origin`, `scale` points per canvas unit.
+/// Images are left out: only a host with pictures (the feature tour) lays
+/// them between these layers.
+pub(crate) fn paint_shapes(
+    shapes: &[Shape],
+    origin: Point<Pixels>,
+    scale: f32,
+    window: &mut Window,
+    cx: &mut gpui::App,
+) {
+    let at = |x: f32, y: f32| origin + point(px(x * scale), px(y * scale));
+    for shape in shapes {
+        match shape {
+            Shape::Rect {
+                x,
+                y,
+                width,
+                height,
+                color: token,
+                opacity,
+                radius,
+                stroke,
+            } => {
+                let bounds = Bounds::new(at(*x, *y), size_of(width * scale, height * scale));
+                let ink = faded(token, *opacity);
+                let quad = if *stroke > 0. {
+                    gpui::outline(bounds, ink, gpui::BorderStyle::Solid)
+                        .border_widths(px(stroke * scale))
+                } else {
+                    fill(bounds, ink)
+                };
+                window.paint_quad(quad.corner_radii(px(radius * scale)));
+            }
+            Shape::Circle {
+                x,
+                y,
+                radius,
+                color: token,
+                opacity,
+                stroke,
+            } => {
+                let points = (0..=48)
+                    .map(|i| {
+                        let a = i as f32 * std::f32::consts::TAU / 48.;
+                        [x + radius * a.cos(), y + radius * a.sin()]
+                    })
+                    .collect::<Vec<_>>();
+                let ink = faded(token, *opacity);
+                if *stroke > 0. {
+                    paint_path(&points, origin, scale, stroke * scale, false, ink, window);
+                } else {
+                    paint_path(&points[..48], origin, scale, 0., true, ink, window);
+                }
+            }
+            Shape::Line {
+                x1,
+                y1,
+                x2,
+                y2,
+                width,
+                color: token,
+                opacity,
+            } => paint_path(
+                &[[*x1, *y1], [*x2, *y2]],
+                origin,
+                scale,
+                width * scale,
+                false,
+                faded(token, *opacity),
+                window,
+            ),
+            Shape::Polyline {
+                points,
+                width,
+                color: token,
+                opacity,
+            } => paint_path(
+                points,
+                origin,
+                scale,
+                width * scale,
+                false,
+                faded(token, *opacity),
+                window,
+            ),
+            Shape::Label {
+                x,
+                y,
+                text,
+                color: token,
+                size,
+                weight,
+                align,
+                background,
+                opacity,
+            } => paint_label(
+                text,
+                at(*x, *y),
+                size.map_or(12. * scale.max(0.7), |size| size * scale),
+                *weight,
+                *align,
+                faded(token, *opacity),
+                background.map(|b| faded(&b, *opacity)),
+                window,
+                cx,
+            ),
+            Shape::Image { .. } => {}
+        }
+    }
 }
 fn drawing(width: f32, height: f32, shapes: Vec<Shape>) -> AnyElement {
     div()
@@ -1274,87 +1430,7 @@ fn drawing(width: f32, height: f32, shapes: Vec<Shape>) -> AnyElement {
                             px(0.),
                         );
                     window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
-                        for shape in &shapes {
-                            match shape {
-                                Shape::Rect {
-                                    x,
-                                    y,
-                                    width,
-                                    height,
-                                    color: token,
-                                } => window.paint_quad(fill(
-                                    Bounds::new(
-                                        origin + point(px(x * scale), px(y * scale)),
-                                        size(px(width * scale), px(height * scale)),
-                                    ),
-                                    color(token),
-                                )),
-                                Shape::Circle {
-                                    x,
-                                    y,
-                                    radius,
-                                    color: token,
-                                } => {
-                                    let points = (0..48)
-                                        .map(|i| {
-                                            let a = i as f32 * std::f32::consts::TAU / 48.;
-                                            [x + radius * a.cos(), y + radius * a.sin()]
-                                        })
-                                        .collect::<Vec<_>>();
-                                    paint_path(
-                                        &points,
-                                        origin,
-                                        scale,
-                                        0.,
-                                        true,
-                                        color(token),
-                                        window,
-                                    );
-                                }
-                                Shape::Line {
-                                    x1,
-                                    y1,
-                                    x2,
-                                    y2,
-                                    width,
-                                    color: token,
-                                } => paint_path(
-                                    &[[*x1, *y1], [*x2, *y2]],
-                                    origin,
-                                    scale,
-                                    width * scale,
-                                    false,
-                                    color(token),
-                                    window,
-                                ),
-                                Shape::Polyline {
-                                    points,
-                                    width,
-                                    color: token,
-                                } => paint_path(
-                                    points,
-                                    origin,
-                                    scale,
-                                    width * scale,
-                                    false,
-                                    color(token),
-                                    window,
-                                ),
-                                Shape::Label {
-                                    x,
-                                    y,
-                                    text,
-                                    color: token,
-                                } => paint_label(
-                                    text.clone(),
-                                    origin + point(px(x * scale), px(y * scale)),
-                                    token,
-                                    12. * scale.max(0.7),
-                                    window,
-                                    cx,
-                                ),
-                            }
-                        }
+                        paint_shapes(&shapes, origin, scale, window, cx)
                     });
                 },
             )

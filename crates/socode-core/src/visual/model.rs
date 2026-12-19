@@ -58,6 +58,8 @@ pub enum ThemeColor {
     Series4,
     Series5,
     Series6,
+    /// The theme's opaque background: a panel's fill, or text on an accent.
+    Surface,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -223,6 +225,33 @@ pub enum Node {
     },
 }
 
+fn opaque() -> f32 {
+    1.
+}
+
+/// A canvas label's weight.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LabelWeight {
+    #[default]
+    Regular,
+    Medium,
+    Semibold,
+    Bold,
+}
+
+/// Which side of a canvas label its `x` names.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LabelAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+/// Canvas shapes. `opacity` (0–1) fades a shape; `stroke` is an outline's
+/// width, drawn instead of the fill when above 0.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Shape {
@@ -232,12 +261,22 @@ pub enum Shape {
         width: f32,
         height: f32,
         color: ThemeColor,
+        #[serde(default = "opaque")]
+        opacity: f32,
+        #[serde(default)]
+        radius: f32,
+        #[serde(default)]
+        stroke: f32,
     },
     Circle {
         x: f32,
         y: f32,
         radius: f32,
         color: ThemeColor,
+        #[serde(default = "opaque")]
+        opacity: f32,
+        #[serde(default)]
+        stroke: f32,
     },
     Line {
         x1: f32,
@@ -246,17 +285,48 @@ pub enum Shape {
         y2: f32,
         width: f32,
         color: ThemeColor,
+        #[serde(default = "opaque")]
+        opacity: f32,
     },
     Polyline {
         points: Vec<[f32; 2]>,
         width: f32,
         color: ThemeColor,
+        #[serde(default = "opaque")]
+        opacity: f32,
     },
+    /// Text whose top edge is at `y`. `size` is in canvas units (12 by
+    /// default); `background` sets it on a pill.
     Label {
         x: f32,
         y: f32,
         text: String,
         color: ThemeColor,
+        #[serde(default)]
+        size: Option<f32>,
+        #[serde(default)]
+        weight: LabelWeight,
+        #[serde(default)]
+        align: LabelAlign,
+        #[serde(default)]
+        background: Option<ThemeColor>,
+        #[serde(default = "opaque")]
+        opacity: f32,
+    },
+    /// An image the host provides by name (a feature tour's pictures);
+    /// hosts without one draw nothing. `frame` adds a hairline and a shadow.
+    Image {
+        name: String,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        #[serde(default = "opaque")]
+        opacity: f32,
+        #[serde(default)]
+        radius: f32,
+        #[serde(default)]
+        frame: bool,
     },
 }
 
@@ -631,6 +701,17 @@ impl Budget {
 }
 
 impl Shape {
+    pub fn opacity(&self) -> f32 {
+        match self {
+            Self::Rect { opacity, .. }
+            | Self::Circle { opacity, .. }
+            | Self::Line { opacity, .. }
+            | Self::Polyline { opacity, .. }
+            | Self::Label { opacity, .. }
+            | Self::Image { opacity, .. } => *opacity,
+        }
+    }
+
     fn validate(&self, budget: &mut Budget) -> Result<(), String> {
         match self {
             Self::Rect {
@@ -638,17 +719,28 @@ impl Shape {
                 y,
                 width,
                 height,
+                radius,
+                stroke,
                 ..
             } => {
                 coordinate(*x)?;
                 coordinate(*y)?;
                 bounded(*width as f64, 0., 10_000., "rectangle width")?;
                 bounded(*height as f64, 0., 10_000., "rectangle height")?;
+                bounded(*radius as f64, 0., 10_000., "rectangle radius")?;
+                bounded(*stroke as f64, 0., 12., "rectangle stroke")?;
             }
-            Self::Circle { x, y, radius, .. } => {
+            Self::Circle {
+                x,
+                y,
+                radius,
+                stroke,
+                ..
+            } => {
                 coordinate(*x)?;
                 coordinate(*y)?;
                 bounded(*radius as f64, 0., 10_000., "circle radius")?;
+                bounded(*stroke as f64, 0., 12., "circle stroke")?;
             }
             Self::Line {
                 x1,
@@ -674,12 +766,43 @@ impl Shape {
                 }
                 bounded(*width as f64, 0.1, 12., "line width")?;
             }
-            Self::Label { x, y, text, .. } => {
+            Self::Label {
+                x, y, text, size, ..
+            } => {
                 coordinate(*x)?;
                 coordinate(*y)?;
                 budget.text(text, 1024)?;
+                if let Some(size) = size {
+                    bounded(*size as f64, 6., 96., "label size")?;
+                }
+            }
+            Self::Image {
+                name,
+                x,
+                y,
+                width,
+                height,
+                radius,
+                ..
+            } => {
+                let valid = !name.is_empty()
+                    && name.len() <= 64
+                    && name
+                        .bytes()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-');
+                if !valid {
+                    return Err(
+                        "Image names are 1–64 lowercase ASCII letters, digits or hyphens".into(),
+                    );
+                }
+                coordinate(*x)?;
+                coordinate(*y)?;
+                bounded(*width as f64, 0., 10_000., "image width")?;
+                bounded(*height as f64, 0., 10_000., "image height")?;
+                bounded(*radius as f64, 0., 10_000., "image radius")?;
             }
         }
+        bounded(self.opacity() as f64, 0., 1., "opacity")?;
         if budget.vertices > 32_768 {
             return Err("Visual geometry vertex budget exceeded".into());
         }

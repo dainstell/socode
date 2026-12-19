@@ -2,7 +2,7 @@
 //! data source menu (connect, reveal, agent access, import) and agents'
 //! statements, which show in an "Agent" console of their data source.
 use super::*;
-use socode_core::db::McpAccess;
+use socode_core::db::AgentAccess;
 
 /// The name of the console agents' statements are written to.
 const AGENT_CONSOLE: &str = "Agent";
@@ -69,14 +69,14 @@ impl DatabaseView {
         self.open_dialog(id, window, cx);
     }
 
-    pub(crate) fn set_mcp_access(&mut self, id: &str, access: McpAccess, cx: &mut Context<Self>) {
+    pub(crate) fn set_mcp_access(&mut self, id: &str, access: AgentAccess, cx: &mut Context<Self>) {
         let Some(source) = self.sources.iter_mut().find(|s| s.id == id) else {
             return;
         };
-        if source.mcp == access {
+        if AgentAccess::of(source) == access {
             return;
         }
-        source.mcp = access;
+        access.apply(source);
         if let Err(error) = self.store.save(&self.sources) {
             self.notice = Some(format!("Data sources were not saved: {error}"));
         }

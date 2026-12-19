@@ -10,7 +10,7 @@ use gpui::{
     Subscription, Task, Window, div, prelude::*, px, rgb,
 };
 use socode_core::db::{
-    Connection, DataSource, DbKind, McpAccess, Tunnel, TunnelKind, runtime::runtime,
+    AgentAccess, Connection, DataSource, DbKind, Tunnel, TunnelKind, runtime::runtime,
 };
 
 pub(crate) enum DialogEvent {
@@ -397,15 +397,15 @@ impl SourceDialog {
 
     /// What agents in sessions may do with the source.
     fn agents_row(&self, cx: &mut Context<Self>) -> AnyElement {
-        let current = self.source.mcp;
+        let current = AgentAccess::of(&self.source);
         Self::chips(
             "Agents (socode_db MCP)",
-            McpAccess::ALL.into_iter().map(|access| {
+            AgentAccess::ALL.into_iter().map(|access| {
                 (
-                    SharedString::from(format!("database-agents-{}", access.badge())),
+                    SharedString::from(format!("database-agents-{}", access.key())),
                     access.label(),
                     access == current,
-                    Box::new(move |s: &mut DataSource| s.mcp = access)
+                    Box::new(move |s: &mut DataSource| access.apply(s))
                         as Box<dyn Fn(&mut DataSource)>,
                 )
             }),

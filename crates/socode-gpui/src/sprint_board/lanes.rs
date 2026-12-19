@@ -330,6 +330,53 @@ fn lane_control(
         )
 }
 
+/// The title field of a card being added to `lane`, under its header.
+fn add_card_field(
+    view: &SprintBoardView,
+    lane: &Lane,
+    cx: &mut Context<SprintBoardView>,
+) -> Option<AnyElement> {
+    if view.adding.as_deref() != Some(lane.title()) {
+        return None;
+    }
+    let creating = view.creating;
+    Some(
+        div()
+            .debug_selector(|| "sprint-new-card".into())
+            .mx_1()
+            .px_2()
+            .py(px(8.))
+            .rounded(px(card::RADIUS))
+            .border_1()
+            .border_color(accent_color().opacity(0.5))
+            .bg(content(0.04))
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(div().flex_1().min_w_0().child(view.inputs.new_card.clone()))
+            .child(if creating {
+                div()
+                    .text_size(px(11.))
+                    .text_color(content(0.45))
+                    .child("Adding…")
+                    .into_any_element()
+            } else {
+                lane_control(
+                    ("sprint-new-card-cancel", 0),
+                    "sprint-new-card-cancel".into(),
+                    "Cancel the new card".into(),
+                    "x",
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.adding = None;
+                    cx.notify();
+                }))
+                .into_any_element()
+            })
+            .into_any_element(),
+    )
+}
+
 /// A lane's header: its colour, title, count and points, the fold and the
 /// lane menu. It drags to reorder the lanes.
 fn lane_header(
@@ -395,6 +442,19 @@ fn lane_header(
             )
         })
         .child(div().flex_1())
+        .child({
+            let lane = title.clone();
+            lane_control(
+                ("sprint-lane-add", ix),
+                format!("sprint-lane-add-{ix}"),
+                format!("Add a card to {title}"),
+                "plus",
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.start_adding(lane.clone(), window, cx);
+                cx.stop_propagation();
+            }))
+        })
         .child(
             lane_control(
                 ("sprint-lane-fold", ix),
@@ -646,6 +706,7 @@ fn full_lane(
         })
         .when(lifted, |d| d.opacity(0.5))
         .child(lane_header(ix, lane, shown, cx))
+        .children(add_card_field(view, lane, cx))
         .child(
             div()
                 .id(("sprint-lane-cards", ix))
@@ -705,7 +766,8 @@ fn swimlanes(
             } else {
                 gpui::transparent_black()
             })
-            .child(lane_header(ix, lane, count, cx));
+            .child(lane_header(ix, lane, count, cx))
+            .children(add_card_field(view, lane, cx));
         headers.push(lane_drop_target(el, at, cx).into_any_element());
     }
     if hidden > 0 {

@@ -41,12 +41,14 @@ mod debug_ui;
 mod dev_reload;
 mod dialog_resize;
 mod diff_view;
+mod diff_window;
 mod editor_analysis;
 mod editor_scrollbar;
 mod editor_syntax;
 mod everywhere;
 mod explorer;
 mod favicons;
+mod feature_tour;
 mod file_editor;
 mod file_history;
 mod file_icons;
@@ -170,6 +172,14 @@ pub(crate) fn version() -> &'static str {
 }
 
 actions!(application, [Quit]);
+/// Quit once every remaining window is a standalone diff window (including
+/// when none are left), so secondary windows like Little keep the app open.
+fn should_quit_after_window_closed(cx: &App) -> bool {
+    cx.windows()
+        .into_iter()
+        .all(|w| w.downcast::<diff_window::DiffWindow>().is_some())
+}
+
 fn quit(cx: &mut App) {
     hide_while_shutting_down(cx);
     let shutdown = cx
@@ -369,6 +379,13 @@ fn main() {
     }
     if cli_args.first().is_some_and(|a| a == "visual-mcp") {
         if let Err(error) = socode_core::visual_bridge::mcp_stdio() {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if cli_args.first().is_some_and(|a| a == "sprint-mcp") {
+        if let Err(error) = socode_core::sprint_bridge::mcp_stdio() {
             eprintln!("{error}");
             std::process::exit(1);
         }
@@ -624,6 +641,8 @@ fn main() {
     }
     // Agents reach the Database view's data sources through this directory.
     socode_core::db_bridge::configure(data_dir().join("db"));
+    // And the project's sprint through the Sprint board's caches.
+    socode_core::sprint_bridge::configure(data_dir());
     socode_core::checkpoint::init(
         database
             .parent()
@@ -775,6 +794,8 @@ fn main() {
         explorer::bind(cx);
         history::bind(cx);
         diff_view::bind(cx);
+        diff_window::bind(cx);
+        commit_form::bind(cx);
         fonts::init(cx);
         terminal::bind(cx);
         code_shell::register(cx);
@@ -790,7 +811,7 @@ fn main() {
         app_update::install(cx);
         usage_footer::bind(cx);
         cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
+            if should_quit_after_window_closed(cx) {
                 quit(cx)
             }
         })
@@ -998,5 +1019,42 @@ mod native_tests {
                 });
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn main_window_close_quits_only_when_only_diff_windows_remain(cx: &mut TestAppContext) {
+        // With no windows open, closing should quit.
+        assert!(cx.update(|cx| should_quit_after_window_closed(cx)));
+
+        // Another window (standing in for Shell or LittleWindow) keeps the app open.
+        let other = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| cx.new(|_| gpui::EmptyView))
+                .unwrap()
+        });
+        assert!(!cx.update(|cx| should_quit_after_window_closed(cx)));
+
+        // A DiffWindow alongside another window still does not quit.
+        let dir = commit_form::tests::repo();
+        let cwd = dir.path().to_string_lossy().to_string();
+        other
+            .update(cx, |_, window, cx| {
+                diff_window::open(cwd, vec!["a.txt".into()], 0, window, cx);
+            })
+            .unwrap();
+        for _ in 0..5 {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(300));
+            cx.run_until_parked();
+        }
+        assert_eq!(cx.update(|cx| cx.windows().len()), 2);
+        assert!(!cx.update(|cx| should_quit_after_window_closed(cx)));
+
+        // Once only the DiffWindow remains, closing quits.
+        other
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+        assert!(cx.update(|cx| should_quit_after_window_closed(cx)));
     }
 }

@@ -1,7 +1,7 @@
 //! The Start dialog (docs/native/sprint-board.md, "Start a card"): which
 //! project and chat a card goes to, whether a new branch named for the card
 //! (`<name>/#<id>`) is made from a base, in the checkout or in a worktree of
-//! its own, and what changes on monday.com. The form is usable at once; the
+//! its own, and what changes in the card's tracker. The form is usable at once; the
 //! card's details and the repository's branches load on the background
 //! executor. `integrations::start::plan` checks the choices and works out
 //! the steps, which the shell runs (`shell/start_card.rs`).
@@ -19,8 +19,8 @@ use gpui::{
 };
 use socode_core::{
     integrations::{
-        BoardRoles, BoardSchema, Cache, ItemDetail, MondayBinding, Provider, StatusKey, branch,
-        sprint::{Card, Sprint, SprintSource},
+        BoardRoles, BoardSchema, Cache, ItemDetail, Provider, StatusKey, TrackerBinding, branch,
+        sprint::{Card, Sprint},
         start::{ChatTarget, StartChoices, StartContext, StartPlan, StartPrefs},
         writeback,
     },
@@ -42,6 +42,8 @@ const ERROR: u32 = 0xf87171;
 /// The card the dialog opens on.
 #[derive(Clone, Debug)]
 pub(crate) struct Seed {
+    /// The tracker the card lives in.
+    pub provider: Provider,
     pub item_id: String,
     pub board_id: String,
     /// Shown until the card loads.
@@ -129,27 +131,6 @@ pub(crate) fn git_step(plan: &StartPlan) -> GitStep {
     }
 }
 
-/// Whether a project's binding works from `board`: the bound board, the
-/// extra boards, or a board of its sprint source.
-pub(crate) fn binds_board(binding: &MondayBinding, board: &str) -> bool {
-    if binding.board == board || binding.extra_boards.iter().any(|b| b == board) {
-        return true;
-    }
-    match &binding.sprint_source {
-        Some(SprintSource::DevBoards {
-            sprints_board,
-            tasks_board,
-            ..
-        }) => tasks_board == board || sprints_board == board,
-        Some(SprintSource::BoardPerSprint {
-            boards,
-            backlog_board,
-            ..
-        }) => boards.iter().any(|b| b == board) || backlog_board.as_deref() == Some(board),
-        None => false,
-    }
-}
-
 /// The project to start in: the open one whose binding names the board,
 /// else the seed's, else the one in front.
 pub(crate) fn pick_project(bound: Option<&str>, seed: Option<&str>, active: &str) -> String {
@@ -163,6 +144,7 @@ pub(crate) fn pick_project(bound: Option<&str>, seed: Option<&str>, active: &str
 /// A card made from the seed alone, for the prefill before the card loads.
 fn placeholder(seed: &Seed) -> Card {
     Card {
+        provider: seed.provider,
         id: seed.item_id.clone(),
         board_id: seed.board_id.clone(),
         title: seed.title.clone(),
@@ -183,6 +165,7 @@ fn placeholder(seed: &Seed) -> Card {
         sprint_name: None,
         subitems: 0,
         updated_at: None,
+        number: None,
     }
 }
 
@@ -191,31 +174,35 @@ fn placeholder(seed: &Seed) -> Card {
 struct Loaded {
     detail: ItemDetail,
     card: Card,
-    binding: Option<MondayBinding>,
+    binding: Option<TrackerBinding>,
     /// The open project whose binding names the board.
     bound_project: Option<String>,
     roles: BoardRoles,
     schema: Option<BoardSchema>,
     me: Option<String>,
-    /// monday.com could not be asked; the saved card stands in.
+    /// The tracker could not be asked; the saved card stands in.
     offline: bool,
 }
 
 fn load(seed: &Seed, data_dir: Option<&Path>, projects: &[String]) -> Result<Loaded, String> {
     let bound = projects.iter().find_map(|project| {
         let (_, config) = writeback::find_config(Path::new(project))?;
-        let binding = config.monday?;
-        binds_board(&binding, &seed.board_id).then(|| (project.clone(), binding))
+        let (provider, binding) = config.into_binding()?;
+        (provider == seed.provider && binding.works_from(&seed.board_id))
+            .then(|| (project.clone(), binding))
     });
-    let cache = data_dir.map(|dir| Cache::new(dir, Provider::Monday));
+    let cache = data_dir.map(|dir| Cache::new(dir, seed.provider));
     let me = cache.as_ref().and_then(Cache::account).map(|a| a.id);
     let snapshot = cache.as_ref().and_then(|c| c.board(&seed.board_id));
-    let client = live_client().ok();
+    let project = (bound.as_ref().map(|(p, _)| p.clone()))
+        .or_else(|| seed.project.clone())
+        .map(std::path::PathBuf::from);
+    let client = live_client(seed.provider, project.as_deref()).ok();
     let live = match &client {
         Some(client) => client
             .item_detail(&seed.item_id, UPDATES)
             .map_err(|e| e.to_string()),
-        None => Err("monday.com is not connected.".to_owned()),
+        None => Err(format!("{} is not connected.", seed.provider.label())),
     };
     let saved = (snapshot.as_ref())
         .and_then(|s| s.items.iter().find(|i| i.id == seed.item_id))
@@ -698,16 +685,16 @@ impl StartDialog {
 // ---------------------------------------------------------------------------
 // Drawing.
 
-fn caption(text: &'static str) -> gpui::Div {
+fn caption(text: impl Into<SharedString>) -> gpui::Div {
     div()
         .text_size(px(11.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(content(0.5))
-        .child(text)
+        .child(text.into())
 }
 
 /// A labelled block of the form.
-fn section(label: &'static str, body: impl IntoElement) -> AnyElement {
+fn section(label: impl Into<SharedString>, body: impl IntoElement) -> AnyElement {
     div()
         .flex()
         .flex_col()
@@ -1165,7 +1152,7 @@ impl StartDialog {
                 .child(div().flex_1().min_w_0().child(self.name.clone()));
             let append = self.checkbox(
                 "start-dialog-append-id",
-                format!("Append monday ID (#{})", self.seed.item_id),
+                format!("Append the card's ID (#{})", self.seed.item_id),
                 choices.append_id,
                 !self.busy,
                 cx,
@@ -1249,7 +1236,7 @@ impl StartDialog {
         let enabled = !self.busy;
         let c = &self.choices;
         section(
-            "On monday.com",
+            format!("On {}", self.seed.provider.label()),
             div()
                 .flex()
                 .flex_col()

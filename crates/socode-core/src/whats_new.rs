@@ -8,7 +8,12 @@ use std::cmp::Ordering;
 use yaml_rust2::{Yaml, YamlLoader};
 
 mod files;
-pub use files::version_of;
+mod tour;
+pub use files::{tour_version_of, version_of};
+pub use tour::{
+    image_url, is_webp, load_images as load_tour_images, valid_image_name, Tour, TourStep,
+    MAX_TOUR_STEPS, TOUR_IMAGES_ENV, TOUR_IMAGE_BASE, TOUR_STAGE,
+};
 
 /// At most this many highlights reach the update card and the appcast.
 pub const MAX_HIGHLIGHTS: usize = 3;
@@ -18,6 +23,8 @@ pub const LAST_VERSION_KEY: &str = "whats-new-last-version";
 
 /// Every embedded notes file as `(version, Markdown)`, in file name order.
 const EMBEDDED: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/whats_new_all.rs"));
+/// Every embedded tour script (`<version>.tour.js`) as `(version, JavaScript)`.
+const EMBEDDED_TOURS: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/whats_new_tours.rs"));
 
 /// One version's notes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -30,6 +37,8 @@ pub struct Notes {
     pub highlights: Vec<String>,
     /// The update cannot be postponed.
     pub critical: bool,
+    /// A feature tour shown before the notes (`tour:` in the front matter).
+    pub tour: Option<Tour>,
     /// The Markdown after the front matter.
     pub body: String,
 }
@@ -237,12 +246,14 @@ pub fn parse(version: &str, markdown: &str) -> Result<Notes, String> {
         Yaml::BadValue | Yaml::Null => false,
         _ => return Err("critical must be true or false.".into()),
     };
+    let tour = tour::parse(&map["tour"])?;
     Ok(Notes {
         version: version.into(),
         title: text(&map["title"]).unwrap_or_else(|| version.into()),
         date: text(&map["date"]),
         highlights,
         critical,
+        tour,
         body: body.trim_start_matches(['\r', '\n']).to_string(),
     })
 }
@@ -289,6 +300,27 @@ pub fn current() -> Option<Notes> {
     let version = env!("CARGO_PKG_VERSION");
     let (_, text) = EMBEDDED.iter().find(|(v, _)| *v == version)?;
     parse(version, text).ok()
+}
+
+/// The embedded tour script of `version`, if it has one.
+pub fn tour_script(version: &str) -> Option<&'static str> {
+    EMBEDDED_TOURS
+        .iter()
+        .find(|(v, _)| *v == version)
+        .map(|(_, script)| *script)
+}
+
+/// The newest embedded notes with a tour whose script is embedded too, for
+/// Help > Feature Tour.
+pub fn latest_tour() -> Option<Notes> {
+    all()
+        .into_iter()
+        .find(|notes| notes.tour.is_some() && tour_script(&notes.version).is_some())
+}
+
+/// Checks a tour against its script (release CI).
+pub fn check_tour(tour: &Tour, script: &str) -> Result<(), String> {
+    tour::check(tour, script)
 }
 
 /// Whether this launch opens the What's new tab: only when an earlier

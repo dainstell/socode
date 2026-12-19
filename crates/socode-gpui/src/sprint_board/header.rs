@@ -168,7 +168,7 @@ pub(super) fn header(view: &mut SprintBoardView, cx: &mut Context<SprintBoardVie
                 .child(
                     icon_button(
                         "sprint-refresh",
-                        "Refresh from monday.com (⌘R)",
+                        super::provider_labels(view.provider).refresh,
                         "refresh-cw",
                     )
                     .debug_selector(|| "sprint-refresh".into())
@@ -179,7 +179,7 @@ pub(super) fn header(view: &mut SprintBoardView, cx: &mut Context<SprintBoardVie
                     d.child(
                         icon_button(
                             "sprint-open-board",
-                            "Open the board in monday.com",
+                            super::provider_labels(view.provider).open_board,
                             "external-link",
                         )
                         .debug_selector(|| "sprint-open-board".into())
@@ -795,8 +795,9 @@ pub(super) fn notices(
         out.push(notice(
             "sprint-offline",
             format!(
-                "Showing the copy saved {}. Connect monday.com to refresh and edit cards.",
-                ago(fetched)
+                "Showing the copy saved {}. Connect {} to refresh and edit cards.",
+                ago(fetched),
+                view.provider.label()
             ),
             false,
             Some(
@@ -823,8 +824,10 @@ pub(super) fn notices(
     if view.filters.mine && view.account.is_none() {
         out.push(notice(
             "sprint-no-account",
-            "Your monday.com account is not known yet; refresh once connected to see your cards."
-                .into(),
+            format!(
+                "Your {} account is not known yet; refresh once connected to see your cards.",
+                view.provider.label()
+            ),
             false,
             None,
         ));

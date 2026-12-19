@@ -16,6 +16,35 @@ use socode_core::provider::Kind;
 /// The interface sizes offered; 90% is the default.
 const SCALES: [u32; 4] = [80, 90, 100, 110];
 
+/// The Performance step's agent counts; Settings offers more.
+const ONBOARD_IDLE_AGENTS: [u32; 4] = [0, 3, 5, 10];
+/// The Performance step's idle timeouts in minutes, 0 last as Never.
+const ONBOARD_IDLE_MINUTES: [u32; 5] = [15, 30, 60, 240, 0];
+
+/// The `choices` the step offers: `picks`, and the saved `current` when it
+/// is another of Settings' choices, in the table's order.
+fn shown_choices(
+    choices: &'static [(u32, &'static str, &'static str)],
+    picks: &[u32],
+    current: u32,
+) -> Vec<(u32, &'static str, &'static str)> {
+    choices
+        .iter()
+        .copied()
+        .filter(|(value, ..)| picks.contains(value) || *value == current)
+        .collect()
+}
+
+/// "15 min", "1 hour", "4 hours", "Never": short enough for a segment.
+fn short_duration(minutes: u32) -> String {
+    match minutes {
+        0 => "Never".into(),
+        60 => "1 hour".into(),
+        m if m % 60 == 0 => format!("{} hours", m / 60),
+        m => format!("{m} min"),
+    }
+}
+
 /// The segmented control's id of an interface size.
 fn scale_id(scale: u32) -> Option<&'static str> {
     const IDS: [(u32, &str); 17] = [
@@ -695,6 +724,97 @@ impl OnboardingView {
             .into_any_element()
     }
 
+    // ---- Performance -----------------------------------------------------
+
+    pub(super) fn performance_step(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let this = cx.entity().downgrade();
+        let agents = shown_choices(
+            &crate::settings::IDLE_AGENT_CHOICES,
+            &ONBOARD_IDLE_AGENTS,
+            self.draft.idle_agents,
+        );
+        let agent_options: Vec<(&'static str, &str)> = agents
+            .iter()
+            .map(|&(_, value, label)| (value, label))
+            .collect();
+        let minutes = shown_choices(
+            &crate::settings::IDLE_TIMEOUT_CHOICES,
+            &ONBOARD_IDLE_MINUTES,
+            self.draft.idle_agent_minutes,
+        );
+        let minute_labels: Vec<String> = minutes
+            .iter()
+            .map(|&(minutes, ..)| short_duration(minutes))
+            .collect();
+        let minute_options: Vec<(&'static str, &str)> = minutes
+            .iter()
+            .zip(&minute_labels)
+            .map(|(&(_, value, _), label)| (value, label.as_str()))
+            .collect();
+        let timeout = cx.entity().downgrade();
+        div()
+            .child(heading(
+                "Performance",
+                "An agent that just answered keeps running, so your next message starts at once. One that stopped starts again first: the agent itself, its MCP servers and the conversation, which takes a few seconds.",
+            ))
+            .child(section("Agents between turns", None).mt_0())
+            .child(
+                list()
+                    .child(
+                        row("onboard-idle-agents", true)
+                            .child(tile(icon("gauge", 14.)))
+                            .child(label(
+                                "Kept ready",
+                                Some("Across conversations, those on screen first. Each one uses memory.".into()),
+                                false,
+                            ))
+                            .child(segmented_control(
+                                "onboard-idle-agents-choice",
+                                "onboard-idle-agents-choice",
+                                "Agents kept ready",
+                                &self.draft.idle_agents.to_string(),
+                                &agent_options,
+                                move |value, _, cx| {
+                                    let _ = this.update(cx, |this, cx| {
+                                        if let Ok(agents) = value.parse() {
+                                            this.draft.idle_agents = agents;
+                                        }
+                                        cx.notify();
+                                    });
+                                },
+                            )),
+                    )
+                    .child(
+                        row("onboard-idle-timeout", false)
+                            .child(tile(icon("clock", 14.)))
+                            .child(label(
+                                "Stop an idle agent after",
+                                Some("Longer keeps the first reply after a break fast.".into()),
+                                false,
+                            ))
+                            .child(segmented_control(
+                                "onboard-idle-timeout-choice",
+                                "onboard-idle-timeout-choice",
+                                "Stop an idle agent after",
+                                &self.draft.idle_agent_minutes.to_string(),
+                                &minute_options,
+                                move |value, _, cx| {
+                                    let _ = timeout.update(cx, |this, cx| {
+                                        if let Ok(minutes) = value.parse() {
+                                            this.draft.idle_agent_minutes = minutes;
+                                        }
+                                        cx.notify();
+                                    });
+                                },
+                            )),
+                    ),
+            )
+            .child(help(
+                "Changing a Claude Code session's model, effort or plan mode keeps its agent ready. Settings → Performance has more choices.",
+            ))
+            .into_any_element()
+    }
+
     // ---- Projects --------------------------------------------------------
 
     fn choose_folder(&mut self, cx: &mut Context<Self>) {
@@ -1249,7 +1369,63 @@ impl OnboardingView {
                             .child(pick.found.origin.clone()),
                     ),
             )
+            .children((!pick.saved).then(|| self.database_agents(project, ix, source, cx)))
             .child(state)
+            .into_any_element()
+    }
+
+    /// What agents may do with a database about to be saved; a click moves
+    /// to the next choice. Writes ask first unless "never ask" is picked.
+    fn database_agents(
+        &self,
+        project: &str,
+        ix: usize,
+        source: &socode_core::db::DataSource,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use socode_core::db::AgentAccess;
+        let access = AgentAccess::of(source);
+        let next = AgentAccess::ALL[(AgentAccess::ALL
+            .iter()
+            .position(|a| *a == access)
+            .unwrap_or(0)
+            + 1)
+            % AgentAccess::ALL.len()];
+        let target = project.to_owned();
+        let label = format!("Agents: {}", access.label());
+        div()
+            .id(SharedString::from(format!("onboard-db-agents-{ix}")))
+            .debug_selector(move || format!("onboard-db-agents-{ix}"))
+            .role(Role::Button)
+            .aria_label(SharedString::from(label.clone()))
+            .tooltip(tip("What agents may do with it: click for the next choice"))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .h(px(22.))
+            .px(px(8.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(content(0.12))
+            .text_size(px(11.))
+            .text_color(content(if access == AgentAccess::WriteUnasked {
+                0.95
+            } else {
+                0.6
+            }))
+            .cursor_pointer()
+            .hover(|s| s.bg(content(0.07)))
+            .child(icon("bot", 12.))
+            .child(label)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(pick) =
+                    (this.draft.setups.get_mut(&target)).and_then(|s| s.databases.get_mut(ix))
+                {
+                    next.apply(&mut pick.found.source);
+                }
+                cx.notify();
+            }))
             .into_any_element()
     }
 

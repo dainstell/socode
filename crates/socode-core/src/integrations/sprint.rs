@@ -1,27 +1,28 @@
-//! Sprints on monday.com and the Sprint board's view model.
+//! Sprints and the Sprint board's view model, whichever tracker keeps them.
 //!
-//! Teams keep sprints in one of two shapes ([`SprintSource`]); both become
-//! a list of [`Sprint`]s, and a sprint's items become a [`SprintBoard`]:
-//! lanes by status label, [`Card`]s and a [`Summary`].
+//! Each provider keeps sprints its own way ([`SprintSource`]) and answers
+//! through [`SprintTracker`]: the source, its [`Sprint`]s, a sprint's items
+//! and the backlog's. A sprint's items become a [`SprintBoard`]: lanes by
+//! status label, [`Card`]s and a [`Summary`].
 //!
-//! The pure parts (name pattern, detection, view model) take `today` so
-//! tests pin it. The fetching parts ([`load`], [`list_sprints`],
-//! [`sprint_items`], [`backlog_items`], [`move_to_sprint`]) go through the
-//! shared [`Cache`]: a fresh board is never asked for twice, and a failed
-//! request falls back to what was last fetched.
+//! The pure parts (view model, the sprint to open) take `today` so tests
+//! pin it. The fetching parts ([`load`], [`board_list`], [`board_snapshot`],
+//! [`board_schema`]) go through the shared [`Cache`]: a fresh board is never
+//! asked for twice, and a failed request falls back to what was last fetched.
 use super::{
-    monday::Monday, roles::words, BoardRoles, BoardSchema, BoardSnapshot, Cache, Container, Group,
-    MondayBinding, Role, StatusCell, StatusKey, StatusOption, Tracker, TrackerError, WorkItem,
+    roles::words, BoardRoles, BoardSchema, BoardSnapshot, Cache, Container, Group, Provider, Role,
+    StatusCell, StatusKey, StatusOption, Tracker, TrackerBinding, TrackerError, WorkItem,
 };
-use chrono::{Datelike, NaiveDate};
+use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
-use std::sync::LazyLock;
 
 /// How long the board list counts as fresh (new sprint boards appear every
 /// sprint, so not longer).
 pub const BOARDS_FRESH_MS: u64 = 60 * 60 * 1000;
 
-/// Where a team keeps its sprints.
+/// Where a team keeps its sprints. Each shape belongs to one provider
+/// ([`SprintSource::provider`]); the saved form (`kind` and its fields) is
+/// what `.socode/integrations.json` holds, so a shape is never renamed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     tag = "kind",
@@ -48,14 +49,63 @@ pub enum SprintSource {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         backlog_board: Option<String>,
     },
+    /// Linear: a team's cycles; issues in no cycle are the backlog.
+    LinearCycles { team: String },
+    /// GitHub Projects: a project's iteration field; items in no iteration
+    /// are the backlog.
+    GitHubIterations { project: String, field: String },
+    /// Jira: a scrum board's sprints; issues in no open sprint are the
+    /// backlog.
+    JiraBoard { board: String },
+    /// No sprints: the whole board as one kanban, without a backlog (a
+    /// GitHub project without an iteration field).
+    WholeBoard { provider: Provider, board: String },
 }
 
 impl SprintSource {
+    /// The tracker that keeps sprints this way.
+    pub fn provider(&self) -> Provider {
+        match self {
+            SprintSource::DevBoards { .. } | SprintSource::BoardPerSprint { .. } => {
+                Provider::Monday
+            }
+            SprintSource::LinearCycles { .. } => Provider::Linear,
+            SprintSource::GitHubIterations { .. } => Provider::GitHub,
+            SprintSource::JiraBoard { .. } => Provider::Jira,
+            SprintSource::WholeBoard { provider, .. } => *provider,
+        }
+    }
+
+    /// Whether `board` is one of the source's boards (its sprints', its
+    /// tasks' or its backlog's).
+    pub fn has_board(&self, board: &str) -> bool {
+        match self {
+            SprintSource::DevBoards {
+                sprints_board,
+                tasks_board,
+                ..
+            } => tasks_board == board || sprints_board == board,
+            SprintSource::BoardPerSprint {
+                boards,
+                backlog_board,
+                ..
+            } => boards.iter().any(|b| b == board) || backlog_board.as_deref() == Some(board),
+            SprintSource::LinearCycles { team } => team == board,
+            SprintSource::GitHubIterations { project, .. } => project == board,
+            SprintSource::JiraBoard { board: own }
+            | SprintSource::WholeBoard { board: own, .. } => own == board,
+        }
+    }
+
     /// The board backlog cards live on, if any.
     pub fn backlog_board(&self) -> Option<&str> {
         match self {
             SprintSource::DevBoards { tasks_board, .. } => Some(tasks_board),
             SprintSource::BoardPerSprint { backlog_board, .. } => backlog_board.as_deref(),
+            SprintSource::LinearCycles { team } => Some(team),
+            SprintSource::GitHubIterations { project, .. } => Some(project),
+            SprintSource::JiraBoard { board } => Some(board),
+            SprintSource::WholeBoard { .. } => None,
         }
     }
 }
@@ -112,189 +162,9 @@ impl Sprint {
     }
 }
 
-/// A sprint name's number and dates.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SprintName {
-    pub number: Option<u32>,
-    pub start: NaiveDate,
-    pub end: NaiveDate,
-}
-
-/// Reads `Sprint 14 (16/11 - 30/11)`: dates `d/m` (or `d.m`), an optional
-/// year (`16/11/2026`, `16/11/26`), `-`, `–` or `—` between. Without a year,
-/// the year is the one that puts the range closest to `today`; a range whose
-/// end comes before its start crosses into the next year.
-pub fn parse_sprint_name(name: &str, today: NaiveDate) -> Option<SprintName> {
-    static SPRINT: LazyLock<regex::Regex> =
-        LazyLock::new(|| regex::Regex::new(r"(?i)\bsprint\b(?:\s*#?\s*(\d+)\b)?").unwrap());
-    static RANGE: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(
-            r"(\d{1,2})[./](\d{1,2})(?:[./](\d{4}|\d{2}))?\s*[-–—]\s*(\d{1,2})[./](\d{1,2})(?:[./](\d{4}|\d{2}))?",
-        )
-        .unwrap()
-    });
-    let sprint = SPRINT.captures(name)?;
-    let number = sprint.get(1).and_then(|m| m.as_str().parse().ok());
-    let range = RANGE.captures(name)?;
-    let num = |i: usize| range.get(i).and_then(|m| m.as_str().parse::<u32>().ok());
-    let year = |i: usize| {
-        range.get(i).and_then(|m| {
-            let y: i32 = m.as_str().parse().ok()?;
-            Some(if m.as_str().len() == 2 { 2000 + y } else { y })
-        })
-    };
-    let (sd, sm, ed, em) = (num(1)?, num(2)?, num(4)?, num(5)?);
-    let crosses = (em, ed) < (sm, sd);
-    let at = |start_year: i32, end_year: i32| -> Option<(NaiveDate, NaiveDate)> {
-        let start = NaiveDate::from_ymd_opt(start_year, sm, sd)?;
-        let end = NaiveDate::from_ymd_opt(end_year, em, ed)?;
-        (start <= end).then_some((start, end))
-    };
-    let (start, end) = match (year(3), year(6)) {
-        (Some(sy), Some(ey)) => at(sy, ey)?,
-        (Some(sy), None) => at(sy, sy + i32::from(crosses))?,
-        (None, Some(ey)) => at(ey - i32::from(crosses), ey)?,
-        (None, None) => {
-            let y = today.year();
-            [y, y - 1, y + 1]
-                .into_iter()
-                .filter_map(|sy| at(sy, sy + i32::from(crosses)))
-                .min_by_key(|(start, end)| distance(*start, *end, today))?
-        }
-    };
-    Some(SprintName { number, start, end })
-}
-
-/// Days from `today` to the range; 0 inside it.
-fn distance(start: NaiveDate, end: NaiveDate, today: NaiveDate) -> i64 {
-    if today < start {
-        (start - today).num_days()
-    } else if today > end {
-        (today - end).num_days()
-    } else {
-        0
-    }
-}
-
-/// A sprint for a board named like a sprint.
-pub fn sprint_of_board(board: &Container, today: NaiveDate) -> Option<Sprint> {
-    let parsed = parse_sprint_name(&board.name, today)?;
-    Some(Sprint {
-        id: board.id.clone(),
-        name: board.name.clone(),
-        board_id: board.id.clone(),
-        number: parsed.number,
-        start: Some(parsed.start),
-        end: Some(parsed.end),
-        state: SprintState::from_dates(Some(parsed.start), Some(parsed.end), today),
-        goal: None,
-    })
-}
-
-/// Sprints of a one-board-per-sprint team: `boards` when given, else every
-/// board named like a sprint (in `workspace` when set). Oldest first.
-pub fn per_board_sprints(
-    all: &[Container],
-    boards: &[String],
-    workspace: Option<&str>,
-    today: NaiveDate,
-) -> Vec<Sprint> {
-    let mut sprints: Vec<Sprint> = if boards.is_empty() {
-        all.iter()
-            .filter(|b| workspace.is_none_or(|w| b.workspace.as_deref() == Some(w)))
-            .filter_map(|b| sprint_of_board(b, today))
-            .collect()
-    } else {
-        boards
-            .iter()
-            .map(|id| {
-                let board = all.iter().find(|b| &b.id == id);
-                let name = board.map(|b| b.name.clone()).unwrap_or_else(|| id.clone());
-                board
-                    .and_then(|b| sprint_of_board(b, today))
-                    .unwrap_or(Sprint {
-                        id: id.clone(),
-                        name,
-                        board_id: id.clone(),
-                        number: None,
-                        start: None,
-                        end: None,
-                        state: SprintState::Planned,
-                        goal: None,
-                    })
-            })
-            .collect()
-    };
-    sort_sprints(&mut sprints);
-    sprints
-}
-
 /// Oldest first; undated ones last.
 pub fn sort_sprints(sprints: &mut [Sprint]) {
     sprints.sort_by_key(|s| (s.start.is_none(), s.start, s.number, s.name.clone()));
-}
-
-/// Sprints of monday dev's Sprints board: one per item. Dates come from the
-/// timeline (or start/due dates, or the name), the state from the
-/// completed and active columns, else the dates.
-pub fn dev_sprints(snapshot: &BoardSnapshot, roles: &BoardRoles, today: NaiveDate) -> Vec<Sprint> {
-    let mut sprints: Vec<Sprint> = snapshot
-        .items
-        .iter()
-        .map(|item| {
-            let cell = |role: Role| roles.get(role).and_then(|c| item.cell(c));
-            let (mut start, mut end) = match cell(Role::Timeline).and_then(|c| c.range()) {
-                Some((from, to)) => (Some(from), Some(to)),
-                None => (
-                    cell(Role::Start).and_then(|c| c.date()),
-                    cell(Role::Due).and_then(|c| c.date()),
-                ),
-            };
-            let parsed = parse_sprint_name(&item.title, today);
-            if start.is_none() && end.is_none() {
-                start = parsed.map(|p| p.start);
-                end = parsed.map(|p| p.end);
-            }
-            let flag = |role: Role, words_like: &[&str]| {
-                let Some(column) = roles.get(role) else {
-                    return false;
-                };
-                if let Some(cell) = item.cell(column) {
-                    return cell.checked();
-                }
-                item.status(Some(column)).is_some_and(|s| {
-                    let label = words(&s.label);
-                    words_like.iter().any(|w| label.iter().any(|l| l == w))
-                })
-            };
-            let state = if flag(
-                Role::Completed,
-                &["done", "completed", "complete", "closed"],
-            ) {
-                SprintState::Completed
-            } else if flag(Role::Active, &["active", "current", "running"]) {
-                SprintState::Active
-            } else {
-                SprintState::from_dates(start, end, today)
-            };
-            Sprint {
-                id: item.id.clone(),
-                name: item.title.clone(),
-                board_id: snapshot.schema.id.clone(),
-                number: parsed
-                    .and_then(|p| p.number)
-                    .or_else(|| words(&item.title).iter().find_map(|w| w.parse().ok())),
-                start,
-                end,
-                state,
-                goal: cell(Role::Goal)
-                    .map(|c| c.text.clone())
-                    .filter(|t| !t.is_empty()),
-            }
-        })
-        .collect();
-    sort_sprints(&mut sprints);
-    sprints
 }
 
 /// The sprint to open: an active one (the latest started), else the next
@@ -324,123 +194,64 @@ pub fn active_sprint(sprints: &[Sprint], today: NaiveDate) -> Option<&Sprint> {
     active.or_else(next).or_else(last)
 }
 
-/// A board that holds cards waiting for a sprint: `Sprint-Ready`, `Backlog`, ...
-pub fn looks_like_backlog(name: &str) -> bool {
-    let w = words(name);
-    let has = |x: &str| w.iter().any(|y| y == x);
-    has("backlog") || (has("sprint") && has("ready")) || has("ready")
-}
+/// What a tracker that keeps sprints offers the Sprint board. The board
+/// sees only this (and [`Tracker`]); each provider maps its own sprints
+/// (monday boards, Linear cycles, Jira sprints, GitHub iterations) onto it.
+pub trait SprintTracker: Tracker {
+    /// The binding's sprint source, else one detected from what the
+    /// account holds; `None` when no sprints were found.
+    fn sprint_source(
+        &self,
+        cache: &Cache,
+        binding: &TrackerBinding,
+        today: NaiveDate,
+    ) -> Result<Option<SprintSource>, TrackerError>;
 
-/// Finds how a team keeps sprints from the board list and the schemas at
-/// hand. `bound` (the project's board) decides when both shapes exist.
-pub fn detect_source(
-    boards: &[Container],
-    schemas: &[BoardSchema],
-    bound: Option<&str>,
-    today: NaiveDate,
-) -> Option<SprintSource> {
-    let workspace_of = |id: &str| {
-        boards
-            .iter()
-            .find(|b| b.id == id)
-            .and_then(|b| b.workspace.clone())
-    };
-    let name_of = |id: &str| {
-        boards
-            .iter()
-            .find(|b| b.id == id)
-            .map(|b| b.name.clone())
-            .or_else(|| schemas.iter().find(|s| s.id == id).map(|s| s.name.clone()))
-    };
-    // monday dev: a board with a sprint link, and the board it links to.
-    let mut dev = Vec::new();
-    for schema in schemas {
-        let roles = BoardRoles::detect(schema);
-        let Some(column) = roles.get(Role::Sprint) else {
-            continue;
-        };
-        let linked = schema.relation_boards(column);
-        let sprints_board = linked
-            .iter()
-            .find(|id| name_of(id).is_some_and(|n| words(&n).iter().any(|w| w.starts_with("sprint"))))
-            .or(linked.first())
-            .cloned()
-            .or_else(|| {
-                let workspace = workspace_of(&schema.id);
-                boards
-                    .iter()
-                    .filter(|b| b.id != schema.id && b.workspace == workspace)
-                    .find(|b| matches!(words(&b.name).as_slice(), [w] if w == "sprints" || w == "sprint"))
-                    .map(|b| b.id.clone())
-            });
-        if let Some(sprints_board) = sprints_board {
-            dev.push(SprintSource::DevBoards {
-                sprints_board,
-                tasks_board: schema.id.clone(),
-                sprint_column: column.to_owned(),
-            });
-        }
-    }
-    // One board per sprint: the family of boards named like sprints.
-    let family: Vec<&Container> = boards
-        .iter()
-        .filter(|b| parse_sprint_name(&b.name, today).is_some())
-        .collect();
-    let workspace = bound
-        .filter(|id| {
-            family.iter().any(|b| b.id == *id)
-                || boards
-                    .iter()
-                    .any(|b| b.id == *id && looks_like_backlog(&b.name))
-        })
-        .and_then(workspace_of)
-        .or_else(|| {
-            // The workspace with the most sprint boards.
-            let mut counts: Vec<(Option<String>, usize)> = Vec::new();
-            for board in &family {
-                match counts.iter_mut().find(|(w, _)| *w == board.workspace) {
-                    Some((_, n)) => *n += 1,
-                    None => counts.push((board.workspace.clone(), 1)),
-                }
-            }
-            counts
-                .into_iter()
-                .max_by_key(|(_, n)| *n)
-                .and_then(|(w, _)| w)
-        });
-    let per_board = (!family.is_empty()).then(|| {
-        let backlog_board = boards
-            .iter()
-            .filter(|b| workspace.is_none() || b.workspace == workspace)
-            .filter(|b| parse_sprint_name(&b.name, today).is_none())
-            .find(|b| looks_like_backlog(&b.name))
-            .map(|b| b.id.clone());
-        SprintSource::BoardPerSprint {
-            boards: Vec::new(),
-            workspace: workspace.clone(),
-            backlog_board,
-        }
-    });
-    let bound_in = |source: &SprintSource| {
-        let Some(bound) = bound else { return false };
-        match source {
-            SprintSource::DevBoards {
-                sprints_board,
-                tasks_board,
-                ..
-            } => bound == sprints_board || bound == tasks_board,
-            SprintSource::BoardPerSprint { backlog_board, .. } => {
-                backlog_board.as_deref() == Some(bound) || family.iter().any(|b| b.id == bound)
-            }
-        }
-    };
-    if let Some(found) = dev.iter().find(|s| bound_in(s)) {
-        return Some(found.clone());
-    }
-    if per_board.as_ref().is_some_and(bound_in) {
-        return per_board;
-    }
-    per_board.or_else(|| dev.into_iter().next())
+    /// The source's sprints, oldest first.
+    fn sprints(
+        &self,
+        cache: &Cache,
+        binding: &TrackerBinding,
+        source: &SprintSource,
+        refresh: bool,
+        today: NaiveDate,
+    ) -> Result<Vec<Sprint>, TrackerError>;
+
+    /// A sprint's items, with the schema of the board they are on.
+    fn sprint_items(
+        &self,
+        cache: &Cache,
+        source: &SprintSource,
+        sprint: &Sprint,
+        refresh: bool,
+    ) -> Result<BoardSnapshot, TrackerError>;
+
+    /// Cards waiting for a sprint; `None` when the source has no backlog.
+    fn backlog_items(
+        &self,
+        cache: &Cache,
+        source: &SprintSource,
+        refresh: bool,
+    ) -> Result<Option<BoardSnapshot>, TrackerError>;
+
+    /// Moves a card into `target` (`None`: the backlog).
+    fn move_to_sprint(
+        &self,
+        cache: &Cache,
+        source: &SprintSource,
+        item: &str,
+        target: Option<&Sprint>,
+    ) -> Result<(), TrackerError>;
+
+    /// Makes a card titled `title` in `sprint` (`None`: the backlog);
+    /// answers its id.
+    fn create_card(
+        &self,
+        cache: &Cache,
+        source: &SprintSource,
+        sprint: Option<&Sprint>,
+        title: &str,
+    ) -> Result<String, TrackerError>;
 }
 
 // ---------------------------------------------------------------------------
@@ -456,6 +267,8 @@ pub struct Tag {
 /// An item as a card on the Sprint board.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Card {
+    /// The tracker the item lives in.
+    pub provider: Provider,
     pub id: String,
     pub board_id: String,
     pub title: String,
@@ -480,9 +293,58 @@ pub struct Card {
     pub sprint_name: Option<String>,
     pub subitems: usize,
     pub updated_at: Option<String>,
+    /// The GitHub issue or pull request behind a project item.
+    pub number: Option<u64>,
 }
 
 impl Card {
+    /// The id people know the card by: monday's `#1234`, Linear's and
+    /// Jira's `ENG-12`, a GitHub issue's `#12` (a draft has none: "Draft").
+    pub fn display_id(&self) -> String {
+        match self.provider {
+            Provider::Monday => format!("#{}", self.id),
+            Provider::Linear | Provider::Jira => self.id.clone(),
+            Provider::GitHub => self
+                .number
+                .map_or_else(|| "Draft".into(), |n| format!("#{n}")),
+        }
+    }
+
+    /// A card just made, before the tracker lists it: its id, title and
+    /// status alone.
+    pub fn made(
+        provider: Provider,
+        id: String,
+        board_id: String,
+        title: String,
+        status: Option<StatusCell>,
+    ) -> Card {
+        Card {
+            provider,
+            id,
+            board_id,
+            title,
+            url: String::new(),
+            group: None,
+            status,
+            done: false,
+            priority: None,
+            people: Vec::new(),
+            people_ids: Vec::new(),
+            points: None,
+            start: None,
+            due: None,
+            kind: Vec::new(),
+            epic: Vec::new(),
+            module: Vec::new(),
+            sprint_ids: Vec::new(),
+            sprint_name: None,
+            subitems: 0,
+            updated_at: None,
+            number: None,
+        }
+    }
+
     pub fn from_item(
         item: &WorkItem,
         schema: &BoardSchema,
@@ -524,6 +386,7 @@ impl Card {
         let people = item.people_in(roles.get(Role::People));
         let sprint = cell(Role::Sprint);
         Card {
+            provider: item.provider,
             id: item.id.clone(),
             board_id: item.board_id.clone(),
             title: item.title.clone(),
@@ -544,7 +407,24 @@ impl Card {
             sprint_name: sprint.map(|c| c.text.clone()).filter(|t| !t.is_empty()),
             subitems: item.subitem_count(),
             updated_at: item.updated_at.clone(),
+            number: item.issue_number(),
         }
+    }
+
+    /// Assigns `id` (shown as `name`), or unassigns them when assigned. A
+    /// tracker with one assignee per item replaces whoever had it.
+    pub fn toggle_person(&mut self, id: &str, name: &str) {
+        if let Some(ix) = self.people_ids.iter().position(|p| p == id) {
+            self.people_ids.remove(ix);
+            self.people.retain(|n| n != name);
+            return;
+        }
+        if self.provider.single_assignee() {
+            self.people_ids.clear();
+            self.people.clear();
+        }
+        self.people_ids.push(id.to_owned());
+        self.people.push(name.to_owned());
     }
 
     /// Past its due date and not done.
@@ -675,7 +555,7 @@ pub struct SprintBoard {
 
 impl SprintBoard {
     /// Lanes, cards and summary for `items` of the board `schema` describes.
-    /// `done_label` is the binding's Done label ([`MondayBinding::label_for`]).
+    /// `done_label` is the binding's Done label ([`TrackerBinding::label_for`]).
     pub fn build(
         schema: &BoardSchema,
         roles: &BoardRoles,
@@ -778,7 +658,7 @@ impl SprintBoard {
 /// The boards the user can see; from the cache while it is fresh. A failed
 /// request falls back to the last list.
 pub fn board_list(
-    client: &Monday,
+    client: &(impl Tracker + ?Sized),
     cache: &Cache,
     refresh: bool,
 ) -> Result<Vec<Container>, TrackerError> {
@@ -800,7 +680,7 @@ pub fn board_list(
 
 /// A board's items; from the cache while fresh (see [`super::cache::FRESH_MS`]).
 pub fn board_snapshot(
-    client: &Monday,
+    client: &(impl Tracker + ?Sized),
     cache: &Cache,
     board: &str,
     refresh: bool,
@@ -830,7 +710,7 @@ pub fn board_snapshot(
 
 /// A board's schema: the cached snapshot's, else one cheap request.
 pub fn board_schema(
-    client: &Monday,
+    client: &(impl Tracker + ?Sized),
     cache: &Cache,
     board: &str,
 ) -> Result<BoardSchema, TrackerError> {
@@ -840,123 +720,123 @@ pub fn board_schema(
     }
 }
 
-/// The binding's sprint source, else the detected one. Detection reads the
-/// board list and the schemas of the bound board, the extra boards and up to
-/// four boards named like task boards.
-pub fn resolve_source(
-    client: &Monday,
-    cache: &Cache,
-    binding: &MondayBinding,
-    today: NaiveDate,
-) -> Result<Option<SprintSource>, TrackerError> {
-    if let Some(source) = &binding.sprint_source {
-        return Ok(Some(source.clone()));
-    }
-    let boards = board_list(client, cache, false)?;
-    let mut ids: Vec<String> = Vec::new();
-    ids.push(binding.board.clone());
-    ids.extend(binding.extra_boards.iter().cloned());
-    ids.extend(
-        boards
-            .iter()
-            .filter(|b| {
-                let w = words(&b.name);
-                w.iter()
-                    .any(|x| x == "tasks" || x == "task" || x == "backlog")
-            })
-            .take(4)
-            .map(|b| b.id.clone()),
-    );
-    let mut seen = std::collections::HashSet::new();
-    ids.retain(|id| !id.is_empty() && seen.insert(id.clone()));
-    let schemas: Vec<BoardSchema> = ids
-        .iter()
-        .filter_map(|id| board_schema(client, cache, id).ok())
-        .collect();
-    Ok(detect_source(
-        &boards,
-        &schemas,
-        Some(&binding.board),
-        today,
-    ))
-}
-
-/// The source's sprints, oldest first.
-pub fn list_sprints(
-    client: &Monday,
-    cache: &Cache,
-    binding: &MondayBinding,
-    source: &SprintSource,
-    refresh: bool,
-    today: NaiveDate,
-) -> Result<Vec<Sprint>, TrackerError> {
-    match source {
-        SprintSource::DevBoards { sprints_board, .. } => {
-            let snapshot = board_snapshot(client, cache, sprints_board, refresh)?;
-            let roles = binding.roles_for(&snapshot.schema);
-            Ok(dev_sprints(&snapshot, &roles, today))
-        }
-        SprintSource::BoardPerSprint {
-            boards, workspace, ..
-        } => {
-            let all = board_list(client, cache, refresh)?;
-            Ok(per_board_sprints(&all, boards, workspace.as_deref(), today))
-        }
+/// The one "sprint" of a board without sprints: the board itself, running.
+pub fn whole_board_sprint(schema: &BoardSchema) -> Sprint {
+    Sprint {
+        id: WHOLE_BOARD.into(),
+        name: if schema.name.is_empty() {
+            "Board".into()
+        } else {
+            schema.name.clone()
+        },
+        board_id: schema.id.clone(),
+        number: None,
+        start: None,
+        end: None,
+        state: SprintState::Active,
+        goal: None,
     }
 }
 
-/// A sprint's items: the sprint's board, or the Tasks board's items linked
-/// to the sprint (filtered here: one cached fetch serves every sprint).
-pub fn sprint_items(
-    client: &Monday,
-    cache: &Cache,
-    source: &SprintSource,
-    sprint: &Sprint,
-    refresh: bool,
-) -> Result<BoardSnapshot, TrackerError> {
-    match source {
-        SprintSource::DevBoards {
-            tasks_board,
-            sprint_column,
-            ..
-        } => {
-            let mut snapshot = board_snapshot(client, cache, tasks_board, refresh)?;
-            snapshot.items.retain(|item| {
-                item.cell(sprint_column)
-                    .is_some_and(|c| c.ids.contains(&sprint.id))
-            });
-            Ok(snapshot)
-        }
-        SprintSource::BoardPerSprint { .. } => {
-            board_snapshot(client, cache, &sprint.board_id, refresh)
-        }
-    }
-}
+/// [`whole_board_sprint`]'s id.
+pub const WHOLE_BOARD: &str = "whole-board";
 
-/// Cards waiting for a sprint: the backlog board's items, or the Tasks
-/// board's items linked to no sprint. `None` without a backlog board.
-pub fn backlog_items(
-    client: &Monday,
+/// Cards waiting for a sprint; `None` for a source without a backlog
+/// (the whole board has none).
+pub fn backlog(
+    client: &(impl SprintTracker + ?Sized),
     cache: &Cache,
     source: &SprintSource,
     refresh: bool,
 ) -> Result<Option<BoardSnapshot>, TrackerError> {
     match source {
-        SprintSource::DevBoards {
-            tasks_board,
-            sprint_column,
-            ..
-        } => {
-            let mut snapshot = board_snapshot(client, cache, tasks_board, refresh)?;
-            snapshot
-                .items
-                .retain(|item| item.cell(sprint_column).is_none_or(|c| c.ids.is_empty()));
-            Ok(Some(snapshot))
+        SprintSource::WholeBoard { .. } => Ok(None),
+        source => client.backlog_items(cache, source, refresh),
+    }
+}
+
+/// Moves a card into `target` (`None`: the backlog); a board without
+/// sprints has nowhere to move it.
+pub fn move_card(
+    client: &(impl SprintTracker + ?Sized),
+    cache: &Cache,
+    source: &SprintSource,
+    item: &str,
+    target: Option<&Sprint>,
+) -> Result<(), TrackerError> {
+    match source {
+        SprintSource::WholeBoard { .. } => Err(TrackerError::Api(
+            "This board has no sprints to move cards between.".into(),
+        )),
+        source => client.move_to_sprint(cache, source, item, target),
+    }
+}
+
+/// Makes a card titled `title` in `sprint` and, with `status` (a status
+/// column and label of `board`, the board the sprint's cards are on), sets
+/// its status; answers the new card's id. The status is a second write, so
+/// a card whose status was refused still exists, and the error says so.
+pub fn create_card(
+    client: &(impl SprintTracker + ?Sized),
+    cache: &Cache,
+    source: &SprintSource,
+    sprint: Option<&Sprint>,
+    title: &str,
+    board: &str,
+    status: Option<(&str, &str)>,
+) -> Result<String, TrackerError> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Err(TrackerError::Api("A card needs a title.".into()));
+    }
+    // A whole board's one "sprint" is no sprint of the tracker's.
+    let sprint = sprint.filter(|s| s.id != WHOLE_BOARD);
+    let id = client.create_card(cache, source, sprint, title)?;
+    if let Some((column, label)) = status {
+        client
+            .set_status(board, &id, column, label)
+            .map_err(|error| {
+                TrackerError::Api(format!(
+                    "The card was made, but not moved to {label}: {error}"
+                ))
+            })?;
+    }
+    Ok(id)
+}
+
+/// Sets `column` of `item` (on `board`) from `value` as text, by the
+/// column's kind: a status label, a number, a day (`YYYY-MM-DD`), else the
+/// tracker's plain-text form (a dropdown's label, text). Empty clears it
+/// where the tracker can. People are set through
+/// [`Tracker::set_people`].
+pub fn set_field(
+    client: &(impl Tracker + ?Sized),
+    board: &str,
+    item: &str,
+    column: &super::Column,
+    value: &str,
+) -> Result<(), TrackerError> {
+    let value = value.trim();
+    match column.kind.as_str() {
+        "status" if !value.is_empty() => client.set_status(board, item, &column.id, value),
+        "numbers" => {
+            let number = (!value.is_empty())
+                .then(|| value.replace(',', ".").parse::<f64>())
+                .transpose()
+                .map_err(|_| TrackerError::Api(format!("\"{value}\" is no number.")))?;
+            client.set_number(board, item, &column.id, number)
         }
-        SprintSource::BoardPerSprint { backlog_board, .. } => match backlog_board {
-            Some(board) => board_snapshot(client, cache, board, refresh).map(Some),
-            None => Ok(None),
-        },
+        "date" => {
+            let day = (!value.is_empty())
+                .then(|| NaiveDate::parse_from_str(value, "%Y-%m-%d"))
+                .transpose()
+                .map_err(|_| TrackerError::Api(format!("\"{value}\" is no day (YYYY-MM-DD).")))?;
+            client.set_date(board, item, &column.id, day)
+        }
+        "people" => Err(TrackerError::Api(
+            "People are assigned, not typed: use the assignee change.".into(),
+        )),
+        _ => client.set_value(board, item, &column.id, value),
     }
 }
 
@@ -973,17 +853,37 @@ pub struct SprintView {
 /// detected), the sprints, and the chosen sprint's board (`sprint` by id,
 /// else [`active_sprint`]). `Ok(None)` when no sprints were found.
 pub fn load(
-    client: &Monday,
+    client: &(impl SprintTracker + ?Sized),
     cache: &Cache,
-    binding: &MondayBinding,
+    binding: &TrackerBinding,
     sprint: Option<&str>,
     refresh: bool,
     today: NaiveDate,
 ) -> Result<Option<SprintView>, TrackerError> {
-    let Some(source) = resolve_source(client, cache, binding, today)? else {
+    let Some(source) = client.sprint_source(cache, binding, today)? else {
         return Ok(None);
     };
-    let sprints = list_sprints(client, cache, binding, &source, refresh, today)?;
+    if let SprintSource::WholeBoard { board, .. } = &source {
+        let snapshot = board_snapshot(client, cache, board, refresh)?;
+        let whole = whole_board_sprint(&snapshot.schema);
+        let roles = binding.roles_for(&snapshot.schema);
+        let mut view = SprintBoard::build(
+            &snapshot.schema,
+            &roles,
+            &snapshot.items,
+            Some(whole.clone()),
+            binding.label_for(StatusKey::Done),
+            today,
+        );
+        view.truncated = snapshot.truncated;
+        view.fetched_at = snapshot.fetched_at;
+        return Ok(Some(SprintView {
+            source,
+            sprints: vec![whole],
+            board: view,
+        }));
+    }
+    let sprints = client.sprints(cache, binding, &source, refresh, today)?;
     let chosen = match sprint {
         Some(id) => sprints.iter().find(|s| s.id == id),
         None => active_sprint(&sprints, today),
@@ -991,7 +891,7 @@ pub fn load(
     let Some(chosen) = chosen.cloned() else {
         return Ok(None);
     };
-    let snapshot = sprint_items(client, cache, &source, &chosen, refresh)?;
+    let snapshot = client.sprint_items(cache, &source, &chosen, refresh)?;
     let roles = binding.roles_for(&snapshot.schema);
     let mut board = SprintBoard::build(
         &snapshot.schema,
@@ -1010,74 +910,16 @@ pub fn load(
     }))
 }
 
-/// The group a card lands in on a sprint's board: one titled like the
-/// sprint, else the first that is not archived, else the first.
-pub fn landing_group<'a>(schema: &'a BoardSchema, sprint_name: Option<&str>) -> Option<&'a Group> {
-    let named = sprint_name.and_then(|name| {
-        schema
-            .groups
-            .iter()
-            .find(|g| g.title.trim().eq_ignore_ascii_case(name.trim()))
-    });
-    named
-        .or_else(|| {
-            schema.groups.iter().find(|g| {
-                !words(&g.title)
-                    .iter()
-                    .any(|w| w == "archived" || w == "archive")
-            })
-        })
-        .or(schema.groups.first())
-}
-
-/// Moves a card into `target` (`None`: the backlog). Dev boards relink the
-/// task; one board per sprint moves the item to the target's board.
-pub fn move_to_sprint(
-    client: &Monday,
-    cache: &Cache,
-    source: &SprintSource,
-    item: &str,
-    target: Option<&Sprint>,
-) -> Result<(), TrackerError> {
-    match source {
-        SprintSource::DevBoards {
-            tasks_board,
-            sprint_column,
-            ..
-        } => {
-            let ids: Vec<String> = target.map(|s| vec![s.id.clone()]).unwrap_or_default();
-            client.set_relation(tasks_board, item, sprint_column, &ids)
-        }
-        SprintSource::BoardPerSprint { backlog_board, .. } => {
-            let (board, name) = match target {
-                Some(sprint) => (sprint.board_id.as_str(), Some(sprint.name.as_str())),
-                None => (
-                    backlog_board
-                        .as_deref()
-                        .ok_or_else(|| TrackerError::Api("Choose a backlog board first.".into()))?,
-                    None,
-                ),
-            };
-            let schema = board_schema(client, cache, board)?;
-            let group = landing_group(&schema, name)
-                .ok_or_else(|| TrackerError::Api("That board has no group to move into.".into()))?;
-            client.move_item_to_board(board, &group.id, item)
-        }
-    }
-}
-
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use crate::integrations::{monday::Transport, Cell, Column, PeopleCell, Provider};
-    use serde_json::{json, Value};
-    use std::sync::{Arc, Mutex};
+    use crate::integrations::{monday::sprint::per_board_sprints, Cell, Column, PeopleCell};
 
-    fn day(y: i32, m: u32, d: u32) -> NaiveDate {
+    pub(crate) fn day(y: i32, m: u32, d: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(y, m, d).unwrap()
     }
 
-    fn board(id: &str, name: &str, workspace: &str) -> Container {
+    pub(crate) fn board(id: &str, name: &str, workspace: &str) -> Container {
         Container {
             id: id.into(),
             name: name.into(),
@@ -1085,76 +927,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn sprint_names_are_read_with_the_closest_year() {
-        let today = day(2026, 12, 5);
-        let s = parse_sprint_name("Sprint 14 (16/11 - 30/11)", today).unwrap();
-        assert_eq!(
-            (s.number, s.start, s.end),
-            (Some(14), day(2026, 11, 16), day(2026, 11, 30))
-        );
-        let s = parse_sprint_name("Sprint 15 (01/12 – 15/12)", today).unwrap();
-        assert_eq!((s.start, s.end), (day(2026, 12, 1), day(2026, 12, 15)));
-        // Across new year.
-        let s = parse_sprint_name("Sprint 17 (29/12 - 12/01)", today).unwrap();
-        assert_eq!((s.start, s.end), (day(2026, 12, 29), day(2027, 1, 12)));
-        // In January, a December sprint is last year's.
-        let s = parse_sprint_name("Sprint 15 (01/12 - 15/12)", day(2027, 1, 3)).unwrap();
-        assert_eq!(s.start, day(2026, 12, 1));
-        // An early-January sprint seen in December is next year's.
-        let s = parse_sprint_name("Sprint 18 (13/01 - 26/01)", today).unwrap();
-        assert_eq!(s.start, day(2027, 1, 13));
-        // Explicit years win.
-        let s = parse_sprint_name("Sprint 3 (1.2.2025 - 14.2.2025)", today).unwrap();
-        assert_eq!((s.start, s.end), (day(2025, 2, 1), day(2025, 2, 14)));
-        let s = parse_sprint_name("sprint #9 (28/02/25-13/03)", today).unwrap();
-        assert_eq!((s.number, s.end), (Some(9), day(2025, 3, 13)));
-        assert!(parse_sprint_name("Sprint-Ready", today).is_none());
-        assert!(parse_sprint_name("Sprints", today).is_none());
-        assert!(parse_sprint_name("Release 16/11 - 30/11", today).is_none());
-        assert!(parse_sprint_name("Sprint 1 (31/02 - 10/03)", today).is_none());
-    }
-
-    #[test]
-    fn states_and_the_active_sprint_follow_today() {
-        let today = day(2026, 12, 5);
-        let boards = [
-            board("14", "Sprint 14 (16/11 - 30/11)", "PRODUCT HUB"),
-            board("15", "Sprint 15 (01/12 - 15/12)", "PRODUCT HUB"),
-            board("16", "Sprint 16 (16/12 - 29/12)", "PRODUCT HUB"),
-            board("r", "Sprint-Ready", "PRODUCT HUB"),
-            board("x", "Sprint 2 (01/12 - 15/12)", "Other"),
-        ];
-        let sprints = per_board_sprints(&boards, &[], Some("PRODUCT HUB"), today);
-        let states: Vec<_> = sprints.iter().map(|s| (s.id.as_str(), s.state)).collect();
-        assert_eq!(
-            states,
-            [
-                ("14", SprintState::Completed),
-                ("15", SprintState::Active),
-                ("16", SprintState::Planned)
-            ]
-        );
-        assert_eq!(active_sprint(&sprints, today).unwrap().id, "15");
-        assert_eq!(sprints[1].days_left(today), Some(11));
-        assert_eq!(sprints[1].days_left(day(2026, 12, 15)), Some(1));
-        assert_eq!(sprints[0].days_left(today), Some(0));
-        // Between sprints: the next planned one.
-        let gap = per_board_sprints(&boards[..1], &[], None, today);
-        assert_eq!(
-            active_sprint(&gap, today).unwrap().id,
-            "14",
-            "only a completed one"
-        );
-        let ahead = per_board_sprints(&[boards[0].clone(), boards[2].clone()], &[], None, today);
-        assert_eq!(active_sprint(&ahead, today).unwrap().id, "16");
-        // An explicit list keeps boards whose names do not parse.
-        let listed = per_board_sprints(&boards, &["r".into(), "15".into()], None, today);
-        assert_eq!(listed.len(), 2);
-        assert_eq!(listed[1].name, "Sprint-Ready");
-    }
-
-    fn schema(id: &str, name: &str, columns: &[(&str, &str, &str)]) -> BoardSchema {
+    pub(crate) fn schema(id: &str, name: &str, columns: &[(&str, &str, &str)]) -> BoardSchema {
         BoardSchema {
             id: id.into(),
             name: name.into(),
@@ -1170,66 +943,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn detection_prefers_the_shape_the_bound_board_belongs_to() {
-        let today = day(2026, 12, 5);
-        let boards = [
-            board("ready", "Sprint-Ready", "PRODUCT HUB"),
-            board("s14", "Sprint 14 (16/11 - 30/11)", "PRODUCT HUB"),
-            board("epics", "Epics", "Dev"),
-            board("sprints", "Sprints", "Dev"),
-            board("tasks", "Tasks", "Dev"),
-        ];
-        let mut tasks = schema(
-            "tasks",
-            "Tasks",
-            &[
-                ("task_sprint", "Sprint", "board_relation"),
-                ("task_epic", "Epic", "board_relation"),
-            ],
-        );
-        tasks.relations = vec![
-            ("task_sprint".into(), vec!["sprints".into()]),
-            ("task_epic".into(), vec!["epics".into()]),
-        ];
-        let dev = SprintSource::DevBoards {
-            sprints_board: "sprints".into(),
-            tasks_board: "tasks".into(),
-            sprint_column: "task_sprint".into(),
-        };
-        let per_board = SprintSource::BoardPerSprint {
-            boards: vec![],
-            workspace: Some("PRODUCT HUB".into()),
-            backlog_board: Some("ready".into()),
-        };
-        let schemas = [tasks.clone()];
-        assert_eq!(
-            detect_source(&boards, &schemas, Some("tasks"), today),
-            Some(dev.clone())
-        );
-        assert_eq!(
-            detect_source(&boards, &schemas, Some("ready"), today),
-            Some(per_board.clone())
-        );
-        assert_eq!(
-            detect_source(&boards, &schemas, Some("s14"), today),
-            Some(per_board.clone())
-        );
-        assert_eq!(
-            detect_source(&boards, &schemas, None, today),
-            Some(per_board)
-        );
-        // Without sprint boards, the dev boards; without relation settings,
-        // the workspace's "Sprints" board.
-        tasks.relations.clear();
-        assert_eq!(
-            detect_source(&boards[2..], &[tasks], None, today),
-            Some(dev)
-        );
-        assert_eq!(detect_source(&boards[2..], &[], None, today), None);
-    }
-
-    fn status(label: &str) -> StatusOption {
+    pub(crate) fn status(label: &str) -> StatusOption {
         StatusOption {
             label: label.into(),
             color: Some("#fff".into()),
@@ -1237,7 +951,7 @@ mod tests {
         }
     }
 
-    fn item(id: &str, status: Option<&str>, cells: Vec<Cell>) -> WorkItem {
+    pub(crate) fn item(id: &str, status: Option<&str>, cells: Vec<Cell>) -> WorkItem {
         WorkItem {
             provider: Provider::Monday,
             id: id.into(),
@@ -1268,7 +982,7 @@ mod tests {
         }
     }
 
-    fn cell(column: &str, kind: &str, text: &str) -> Cell {
+    pub(crate) fn cell(column: &str, kind: &str, text: &str) -> Cell {
         Cell {
             column: column.into(),
             kind: kind.into(),
@@ -1277,7 +991,7 @@ mod tests {
         }
     }
 
-    fn sprint_schema() -> BoardSchema {
+    pub(crate) fn sprint_schema() -> BoardSchema {
         let mut schema = schema(
             "s15",
             "Sprint 15 (01/12 - 15/12)",
@@ -1434,201 +1148,39 @@ mod tests {
     }
 
     #[test]
-    fn dev_sprints_read_timeline_flags_and_goal() {
-        let today = day(2026, 12, 5);
-        let schema = schema(
-            "sprints",
-            "Sprints",
-            &[
-                ("timeline", "Sprint timeline", "timeline"),
-                ("active", "Sprint activation", "checkbox"),
-                ("completed", "Sprint completed", "checkbox"),
-                ("goals", "Sprint goals", "long_text"),
-            ],
-        );
+    fn one_assignee_trackers_replace_the_assignee() {
+        let schema = sprint_schema();
         let roles = BoardRoles::detect(&schema);
-        let sprint = |id: &str, name: &str, cells: Vec<Cell>| WorkItem {
-            title: name.into(),
-            statuses: vec![],
-            people: vec![],
-            ..item(id, None, cells)
-        };
-        let snapshot = BoardSnapshot {
-            schema,
-            items: vec![
-                sprint(
-                    "a",
-                    "Sprint 1",
-                    vec![
-                        cell("timeline", "timeline", "2026-11-16 - 2026-11-29"),
-                        cell("completed", "checkbox", "true"),
-                    ],
-                ),
-                sprint(
-                    "b",
-                    "Sprint 2",
-                    vec![
-                        cell("timeline", "timeline", "2026-11-30 - 2026-12-13"),
-                        cell("goals", "long_text", "Ship login"),
-                    ],
-                ),
-                // Marked active though its dates are ahead.
-                sprint(
-                    "c",
-                    "Sprint 3",
-                    vec![
-                        cell("timeline", "timeline", "2026-12-14 - 2026-12-27"),
-                        cell("active", "checkbox", "true"),
-                    ],
-                ),
-            ],
-            ..Default::default()
-        };
-        let sprints = dev_sprints(&snapshot, &roles, today);
-        let states: Vec<_> = sprints.iter().map(|s| s.state).collect();
+        let mut card = Card::from_item(&item("1", None, vec![]), &schema, &roles, None);
+        card.toggle_person("8", "Grace");
+        assert_eq!(card.people_ids, ["7", "8"], "monday keeps both");
+        card.toggle_person("7", "Zoë");
+        assert_eq!(card.people, ["Grace"]);
+        card.provider = Provider::Linear;
+        card.toggle_person("9", "Ada");
         assert_eq!(
-            states,
-            [
-                SprintState::Completed,
-                SprintState::Active,
-                SprintState::Active
-            ]
-        );
-        assert_eq!(sprints[1].goal.as_deref(), Some("Ship login"));
-        assert_eq!(sprints[1].number, Some(2));
-        assert_eq!(
-            active_sprint(&sprints, today).unwrap().id,
-            "c",
-            "the latest started active one"
+            (card.people_ids.as_slice(), card.people.as_slice()),
+            (&["9".to_owned()][..], &["Ada".to_owned()][..])
         );
     }
 
     #[test]
-    fn landing_groups_skip_archived_ones() {
-        let mut schema = sprint_schema();
-        let group = |id: &str, title: &str| Group {
-            id: id.into(),
-            title: title.into(),
-            color: None,
-        };
-        schema.groups = vec![
-            group("arch", "Archived (ClickUp)"),
-            group("g15", "Sprint 15 (01/12 - 15/12)"),
-            group("new", "New Group"),
-        ];
-        assert_eq!(
-            landing_group(&schema, Some("Sprint 15 (01/12 - 15/12)"))
-                .unwrap()
-                .id,
-            "g15"
+    fn cards_show_the_id_people_know() {
+        let mut card = Card::made(
+            Provider::Monday,
+            "1234".into(),
+            "b".into(),
+            "x".into(),
+            None,
         );
-        assert_eq!(landing_group(&schema, None).unwrap().id, "g15");
-        assert_eq!(landing_group(&schema, Some("other")).unwrap().id, "g15");
-    }
-
-    /// Answers requests in turn and keeps what was sent.
-    #[derive(Clone, Default)]
-    struct Script {
-        answers: Arc<Mutex<Vec<Value>>>,
-        sent: Arc<Mutex<Vec<Value>>>,
-    }
-
-    impl Transport for Script {
-        fn post(&self, _: &str, body: &Value) -> Result<(u16, Value), String> {
-            self.sent.lock().unwrap().push(body.clone());
-            let mut answers = self.answers.lock().unwrap();
-            Ok(if answers.is_empty() {
-                (500, Value::Null)
-            } else {
-                (200, answers.remove(0))
-            })
-        }
-    }
-
-    #[test]
-    fn load_opens_the_active_sprint_board_from_the_cache_and_one_request() {
-        let today = day(2026, 12, 5);
-        let dir = tempfile::tempdir().unwrap();
-        let cache = Cache::new(dir.path(), Provider::Monday);
-        cache
-            .save_boards(&[
-                board("s14", "Sprint 14 (16/11 - 30/11)", "P"),
-                board("s15", "Sprint 15 (01/12 - 15/12)", "P"),
-                board("ready", "Sprint-Ready", "P"),
-            ])
-            .unwrap();
-        let first = json!({ "data": { "boards": [ {
-            "id": "s15", "name": "Sprint 15 (01/12 - 15/12)",
-            "columns": [
-                { "id": "status", "title": "Status", "type": "status", "settings": { "labels": [
-                    { "label": "Working on it", "index": 0 }, { "label": "Done", "index": 1 } ] } },
-                { "id": "sp", "title": "Sprint Points", "type": "numbers", "settings": {} }
-            ],
-            "groups": [ { "id": "g", "title": "Sprint 15 (01/12 - 15/12)" } ],
-            "items_page": { "cursor": null, "items": [ {
-                "id": "1", "name": "Login", "board": { "id": "s15" },
-                "column_values": [
-                    { "id": "status", "type": "status", "text": "Done", "label": "Done" },
-                    { "id": "sp", "type": "numbers", "text": "8" } ] } ] }
-        } ] } });
-        let script = Script {
-            answers: Arc::new(Mutex::new(vec![first])),
-            ..Default::default()
-        };
-        let client = Monday::with_transport("tok".into(), Box::new(script.clone()));
-        let binding = MondayBinding {
-            board: "ready".into(),
-            sprint_source: Some(SprintSource::BoardPerSprint {
-                boards: vec![],
-                workspace: Some("P".into()),
-                backlog_board: Some("ready".into()),
-            }),
-            ..Default::default()
-        };
-        let view = load(&client, &cache, &binding, None, false, today)
-            .unwrap()
-            .unwrap();
-        assert_eq!(view.sprints.len(), 2);
-        assert_eq!(view.board.sprint.as_ref().unwrap().id, "s15");
-        assert_eq!(view.board.summary.points_done, 8.0);
-        assert_eq!(view.board.lanes[1].cards[0].title, "Login");
-        assert_eq!(
-            script.sent.lock().unwrap().len(),
-            2,
-            "the board and its views; the board list came from the cache"
-        );
-        // The second open is all cache.
-        let again = load(&client, &cache, &binding, Some("s15"), false, today)
-            .unwrap()
-            .unwrap();
-        assert_eq!(again.board.summary.cards, 1);
-        assert_eq!(script.sent.lock().unwrap().len(), 2);
-        // Moving the card back to the backlog goes to the backlog's first group.
-        cache
-            .save_board(&BoardSnapshot {
-                schema: BoardSchema {
-                    id: "ready".into(),
-                    groups: vec![Group {
-                        id: "topics".into(),
-                        title: "Ready".into(),
-                        color: None,
-                    }],
-                    ..Default::default()
-                },
-                fetched_at: crate::time::now_ms(),
-                ..Default::default()
-            })
-            .unwrap();
-        script
-            .answers
-            .lock()
-            .unwrap()
-            .push(json!({ "data": { "move_item_to_board": { "id": "1" } } }));
-        move_to_sprint(&client, &cache, &view.source, "1", None).unwrap();
-        let sent = script.sent.lock().unwrap();
-        assert_eq!(
-            sent[2]["variables"],
-            json!({ "board": "ready", "group": "topics", "item": "1" })
-        );
+        assert_eq!(card.display_id(), "#1234");
+        card.provider = Provider::Linear;
+        card.id = "ENG-12".into();
+        assert_eq!(card.display_id(), "ENG-12");
+        card.provider = Provider::GitHub;
+        card.id = "PVTI_lADO".into();
+        assert_eq!(card.display_id(), "Draft");
+        card.number = Some(12);
+        assert_eq!(card.display_id(), "#12");
     }
 }

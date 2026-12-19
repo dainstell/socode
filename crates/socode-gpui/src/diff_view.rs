@@ -822,6 +822,14 @@ impl DiffView {
             self.rebuild(cx);
         }
     }
+    #[cfg(test)]
+    pub(crate) fn files(&self) -> &[DiffFile] {
+        &self.files
+    }
+    #[cfg(test)]
+    pub(crate) fn is_split(&self) -> bool {
+        self.split
+    }
 
     /// The code a row shows in a lane, as written.
     fn line_text(&self, ix: usize, side: usize) -> Option<&str> {

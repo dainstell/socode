@@ -1,7 +1,11 @@
 //! Bounded, expiring provider processes. Each parked process belongs to one
 //! conversation, account, directory and launch configuration.
+use super::live_options::{self, LiveOptions};
 use super::*;
-use std::sync::{atomic::AtomicUsize, OnceLock};
+use std::sync::{
+    atomic::{AtomicU64, AtomicUsize},
+    OnceLock,
+};
 type WriteRequest = (Vec<u8>, mpsc::Sender<std::io::Result<()>>);
 pub(super) struct Input {
     sender: Option<mpsc::Sender<WriteRequest>>,
@@ -205,6 +209,9 @@ pub(super) struct Parked {
     pub wire: Wire,
     pub protocol: Protocol,
     pub key: String,
+    /// The options it runs with that a control request can change, when it
+    /// takes them live.
+    live: Option<LiveOptions>,
     /// What a Remote Control process wrote since it was parked.
     pub backlog: remote_control::Backlog,
     at: Instant,
@@ -219,6 +226,16 @@ impl Parked {
     }
 }
 static LIMIT: AtomicUsize = AtomicUsize::new(0);
+/// The most idle processes the budget allows, across every provider.
+pub const MAX_IDLE: usize = 20;
+/// How long an idle process waits for its next turn before it stops, in
+/// seconds; 0 keeps it until the idle budget, a sleep or the app retires it.
+static IDLE_SECS: AtomicU64 = AtomicU64::new(DEFAULT_IDLE_MINUTES * 60);
+/// Minutes an idle agent waits by default, as Orca's chats do.
+pub const DEFAULT_IDLE_MINUTES: u64 = 30;
+/// How long a stopped turn's process may take to settle before it is
+/// dropped instead of kept warm.
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(180);
 /// Bumped when MCP credentials change: a process that loaded its MCP servers
 /// before then is not reused, so the next turn connects with the new ones.
 static TOOLS_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -282,8 +299,20 @@ fn epochs() -> &'static Mutex<HashMap<Binding, u64>> {
     EPOCHS.get_or_init(Default::default)
 }
 pub fn configure(limit: usize) {
-    LIMIT.store(limit.min(5), Ordering::Relaxed);
+    LIMIT.store(limit.min(MAX_IDLE), Ordering::Relaxed);
     thread::spawn(enforce_idle_limit);
+}
+/// Idle processes stop after `minutes` without a turn; 0 never stops them
+/// for being idle. Applies to processes already waiting too.
+pub fn configure_timeout(minutes: u64) {
+    IDLE_SECS.store(minutes.saturating_mul(60), Ordering::Relaxed);
+}
+/// Whether an idle process parked at `at` has waited long enough to stop.
+pub(super) fn expired(at: Instant) -> bool {
+    match IDLE_SECS.load(Ordering::Relaxed) {
+        0 => false,
+        secs => at.elapsed() >= Duration::from_secs(secs),
+    }
 }
 
 /// Eviction decisions over both pools, one at a time.
@@ -391,14 +420,19 @@ pub(super) fn key(request: &Request) -> String {
     settings.revision = 0;
     settings.handoff = None;
     settings.pending_provider_switch = None;
+    // What a control request changes in a running process is applied when
+    // it is taken; only what a launch decides tells processes apart.
+    let mut model = request.model.clone();
+    let launch = live_options::launch_shape(request, &mut settings, &mut model);
     json!([
         process::owner(),
         request.kind.id(),
         request.binary,
         request.cwd,
         request.provider_id,
-        request.model,
+        model,
         settings,
+        launch,
         request.settings.environment,
         request
             .settings
@@ -411,7 +445,10 @@ pub(super) fn key(request: &Request) -> String {
     ])
     .to_string()
 }
-pub(super) fn take(key: &str) -> Option<Parked> {
+/// The idle process `request`'s turn can run in, switched to the options
+/// the turn wants. `None` sends the turn to a fresh process.
+pub(super) fn take(request: &Request) -> Option<Parked> {
+    let key = key(request);
     let mut pool = idle_pool().lock().unwrap();
     let ix = pool.iter().position(|p| p.key == key)?;
     if LIMIT.load(Ordering::Relaxed) == 0 && !pool[ix].remote() {
@@ -419,14 +456,89 @@ pub(super) fn take(key: &str) -> Option<Parked> {
     }
     let mut parked = pool.remove(ix);
     drop(pool);
-    if (!parked.remote() && parked.at.elapsed() >= Duration::from_secs(180))
+    if (!parked.remote() && expired(parked.at))
         || parked.wire.child.try_wait().ok().flatten().is_some()
     {
         return None;
     }
     drain(&mut parked);
     process::mark_idle(parked.wire.child.id(), false);
+    if let Err(error) = switch_options(&mut parked, request) {
+        if std::env::var_os("SOCODE_NATIVE_TRACE").is_some() {
+            eprintln!("provider-warm-options failed: {error}");
+        }
+        // Dropping it stops the process; the turn starts a fresh one.
+        return None;
+    }
     Some(parked)
+}
+
+/// Sends the option changes between what `parked` runs with and what
+/// `request` wants, and waits for Claude Code to accept every one. What the
+/// process writes meanwhile stays in its backlog for the turn.
+fn switch_options(parked: &mut Parked, request: &Request) -> Result<(), String> {
+    let (Some(from), Some(to)) = (parked.live.as_ref(), LiveOptions::of(request)) else {
+        return Ok(());
+    };
+    let requests = from.requests(&to);
+    if requests.is_empty() {
+        return Ok(());
+    }
+    static SEQUENCE: AtomicU64 = AtomicU64::new(1);
+    let mut waiting = std::collections::HashSet::new();
+    for body in requests {
+        let id = format!("native-option-{}", SEQUENCE.fetch_add(1, Ordering::Relaxed));
+        write_json(
+            &mut parked.wire.stdin,
+            json!({"type":"control_request","request_id":id,"request":body}),
+        )?;
+        waiting.insert(id);
+    }
+    let deadline = Instant::now() + live_options::ANSWER_TIMEOUT;
+    let mut refusal = None;
+    while !waiting.is_empty() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let line = match parked.wire.rx.recv_timeout(left) {
+            Ok(Ok(line)) => line,
+            Ok(Err(error)) => return Err(error),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // A Claude Code without these requests never answers them.
+                live_options::refuse(&request.binary);
+                return Err("Claude Code did not answer an option change".into());
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("The idle process closed its output".into());
+            }
+        };
+        let answer = serde_json::from_slice::<Value>(&line).ok().filter(|v| {
+            v["type"] == "control_response"
+                && v["response"]["request_id"]
+                    .as_str()
+                    .is_some_and(|id| waiting.contains(id))
+        });
+        let Some(answer) = answer else {
+            parked.backlog.push(line);
+            continue;
+        };
+        let response = &answer["response"];
+        waiting.remove(response["request_id"].as_str().unwrap_or_default());
+        if response["subtype"] == "error" {
+            refusal.get_or_insert_with(|| {
+                response["error"]
+                    .as_str()
+                    .unwrap_or("Claude Code turned an option change down")
+                    .to_owned()
+            });
+        }
+    }
+    if let Some(error) = refusal {
+        if live_options::unsupported(&error) {
+            live_options::refuse(&request.binary);
+        }
+        return Err(error);
+    }
+    parked.live = Some(to);
+    Ok(())
 }
 /// The calling conversation's Remote Control process, to follow the turn
 /// somebody started in it.
@@ -470,11 +582,13 @@ pub(super) fn put(wire: Wire, mut protocol: Protocol) {
     protocol.request.settings.attachments.clear();
     protocol.request.settings.turns.clear();
     process::mark_idle(wire.child.id(), true);
+    let live = LiveOptions::of(&protocol.request);
     let mut pool = idle_pool().lock().unwrap();
     pool.push(Parked {
         wire,
         protocol,
         key,
+        live,
         backlog: Default::default(),
         at: Instant::now(),
         owner: process::owner(),
@@ -544,10 +658,12 @@ pub(super) fn prewarm(mut command: Command, mut request: Request, session: Optio
         request.provider_id = session;
     }
     process::mark_idle(wire.child.id(), true);
+    let live = LiveOptions::of(&request);
     idle_pool().lock().unwrap().push(Parked {
         wire,
         protocol: Protocol::new(request),
         key,
+        live,
         backlog: Default::default(),
         at: Instant::now(),
         owner: process::owner(),
@@ -556,7 +672,7 @@ pub(super) fn prewarm(mut command: Command, mut request: Request, session: Optio
     watch();
 }
 /// Expire idle processes and announce Remote Control turns, once a second.
-fn watch() {
+pub(super) fn watch() {
     static WATCH: OnceLock<()> = OnceLock::new();
     WATCH.get_or_init(|| {
         thread::spawn(|| loop {
@@ -568,7 +684,7 @@ fn watch() {
             let mut ix = 0;
             while ix < pool.len() {
                 let remote = pool[ix].remote();
-                if (!remote && (limit == 0 || pool[ix].at.elapsed() >= Duration::from_secs(180)))
+                if (!remote && (limit == 0 || expired(pool[ix].at)))
                     || pool[ix].wire.child.try_wait().ok().flatten().is_some()
                 {
                     gone.push(pool.remove(ix));
@@ -588,6 +704,7 @@ fn watch() {
             for turn in turns {
                 remote_control::announce(turn);
             }
+            opencode::retire_expired();
             enforce_idle_limit();
         });
     });
@@ -610,9 +727,9 @@ pub(super) fn settle_cancelled(mut wire: Wire, mut protocol: Protocol) {
     thread::spawn(move || {
         let settle = move || {
             let started = Instant::now();
-            // This is the existing idle-child retention period after Stop,
-            // not a deadline on an active provider conversation.
-            while started.elapsed() < Duration::from_secs(180)
+            // How long a stopped process may take to settle, not a deadline
+            // on an active provider conversation.
+            while started.elapsed() < SETTLE_TIMEOUT
                 && LIMIT.load(Ordering::Relaxed) > 0
                 && epochs()
                     .lock()
@@ -913,6 +1030,210 @@ for line in sys.stdin:
         assert_ne!(original, key(&request));
         configure(0);
         idle_pool().lock().unwrap().clear();
+    }
+
+    /// A Claude Code stand-in that logs each start's arguments to `starts`
+    /// and each control request to `controls`, and turns down the control
+    /// requests named in `refuse`.
+    fn fake_claude(dir: &Path, refuse: &[&str]) -> (PathBuf, PathBuf, PathBuf) {
+        let binary = dir.join("claude");
+        let starts = dir.join("starts");
+        let controls = dir.join("controls");
+        std::fs::write(
+            &binary,
+            format!(
+                r#"#!/usr/bin/env python3
+import json,sys
+args=sys.argv[1:]
+with open({starts:?},'a') as f: f.write(' '.join(args)+'\n')
+flag='--resume' if '--resume' in args else '--session-id'
+session=args[args.index(flag)+1]
+refuse={refuse:?}
+def send(v): print(json.dumps(v),flush=True)
+for line in sys.stdin:
+ v=json.loads(line)
+ if v.get('type')=='control_request':
+  r=v['request']
+  if r['subtype']!='initialize':
+   with open({controls:?},'a') as f: f.write(json.dumps(r)+'\n')
+  if r['subtype'] in refuse:
+   send({{'type':'control_response','response':{{'subtype':'error','request_id':v['request_id'],'error':'Unsupported control request subtype: '+r['subtype']}}}})
+  else:
+   send({{'type':'control_response','response':{{'subtype':'success','request_id':v['request_id']}}}})
+ elif v.get('type')=='user':
+  send({{'type':'system','subtype':'init','session_id':session}})
+  send({{'type':'assistant','session_id':session,'parent_tool_use_id':None,'message':{{'id':'m','role':'assistant','content':[{{'type':'text','text':'ok'}}]}}}})
+  send({{'type':'result','subtype':'success','session_id':session,'result':'ok'}})
+"#,
+                starts = starts.to_str().unwrap(),
+                controls = controls.to_str().unwrap(),
+                refuse = refuse.iter().map(|r| r.to_string()).collect::<Vec<_>>(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        (binary, starts, controls)
+    }
+
+    /// Runs one turn as conversation 42 and returns the session it used.
+    fn claude_turn(request: &Request) -> String {
+        let mut session = None;
+        crate::process::owned_by(42, || {
+            run(
+                request.clone(),
+                Arc::new(AtomicBool::new(false)),
+                |events| {
+                    for event in events {
+                        if let Event::SessionId(id) = event {
+                            session = Some(id);
+                        }
+                    }
+                    Ok(())
+                },
+            )
+        })
+        .unwrap();
+        session.unwrap_or_else(|| request.provider_id.clone().unwrap())
+    }
+
+    fn lines(path: &Path) -> Vec<String> {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Runs `test` alone in a child test process: the idle limit and pool
+    /// are process-wide, so other provider tests must not park children
+    /// beside it.
+    fn isolated(name: &str, test: impl FnOnce()) {
+        const CHILD: &str = "SOCODE_PARKED_ISOLATED_TEST";
+        if std::env::var(CHILD).ok().as_deref() != Some(name) {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    &format!("provider::parked::tests::{name}"),
+                    "--nocapture",
+                ])
+                .env(CHILD, name)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+        test();
+        configure(0);
+        idle_pool().lock().unwrap().clear();
+    }
+
+    #[test]
+    fn a_warm_claude_takes_a_new_model_effort_and_mode_without_restarting() {
+        isolated(
+            "a_warm_claude_takes_a_new_model_effort_and_mode_without_restarting",
+            || {
+                let dir = tempfile::tempdir().unwrap();
+                let (binary, starts, controls) = fake_claude(dir.path(), &[]);
+                configure(1);
+                let mut request = Request {
+                    kind: Kind::Claude,
+                    binary,
+                    cwd: dir.path().into(),
+                    prompt: "hello".into(),
+                    provider_id: None,
+                    model: Some("model-a".into()),
+                    settings: Settings {
+                        effort: Some("high".into()),
+                        ..Settings::default()
+                    },
+                };
+                request.provider_id = Some(claude_turn(&request));
+                assert_eq!(lines(&starts).len(), 1);
+                // Another model, level, Fast mode and plan mode: same process.
+                request.model = Some("model-b".into());
+                request.settings.effort = Some("low".into());
+                request.settings.fast = true;
+                request.settings.plan = true;
+                claude_turn(&request);
+                assert_eq!(lines(&starts).len(), 1, "{:?}", lines(&starts));
+                let sent: Vec<Value> = lines(&controls)
+                    .iter()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+                assert_eq!(
+                    sent,
+                    vec![
+                        json!({"subtype":"set_model","model":"model-b"}),
+                        json!({"subtype":"apply_flag_settings","settings":{"effortLevel":"low","fastMode":true}}),
+                        json!({"subtype":"set_permission_mode","mode":"plan"}),
+                    ]
+                );
+                // Unchanged options send nothing.
+                claude_turn(&request);
+                assert_eq!(lines(&starts).len(), 1);
+                assert_eq!(lines(&controls).len(), 3);
+                // Full access is decided at launch: a new process.
+                request.settings.access = AccessMode::FullAccess;
+                claude_turn(&request);
+                let started = lines(&starts);
+                assert_eq!(started.len(), 2, "{started:?}");
+                assert!(started[1].contains("--allow-dangerously-skip-permissions"));
+                assert!(started[1].contains("--permission-mode plan"));
+                assert!(started[1].contains("--model model-b"));
+            },
+        );
+    }
+
+    #[test]
+    fn a_claude_that_refuses_option_changes_restarts_and_is_remembered() {
+        isolated(
+            "a_claude_that_refuses_option_changes_restarts_and_is_remembered",
+            || {
+                let dir = tempfile::tempdir().unwrap();
+                let (binary, starts, controls) = fake_claude(dir.path(), &["set_model"]);
+                configure(1);
+                let mut request = Request {
+                    kind: Kind::Claude,
+                    binary,
+                    cwd: dir.path().into(),
+                    prompt: "hello".into(),
+                    provider_id: None,
+                    model: Some("model-a".into()),
+                    settings: Settings::default(),
+                };
+                request.provider_id = Some(claude_turn(&request));
+                request.model = Some("model-b".into());
+                claude_turn(&request);
+                let started = lines(&starts);
+                assert_eq!(started.len(), 2, "{started:?}");
+                assert!(started[1].contains("--model model-b"));
+                assert_eq!(lines(&controls).len(), 1);
+                // Remembered: the next change restarts without asking.
+                request.model = Some("model-c".into());
+                claude_turn(&request);
+                assert_eq!(lines(&starts).len(), 3);
+                assert_eq!(lines(&controls).len(), 1);
+                // And an unchanged turn still reuses the warm process.
+                claude_turn(&request);
+                assert_eq!(lines(&starts).len(), 3);
+            },
+        );
+    }
+
+    #[test]
+    fn idle_processes_wait_as_long_as_the_timeout_says() {
+        let long_ago = Instant::now() - Duration::from_secs(2 * 60 * 60);
+        configure_timeout(30);
+        assert!(!expired(Instant::now()));
+        assert!(expired(long_ago));
+        configure_timeout(0);
+        assert!(!expired(long_ago));
+        configure_timeout(DEFAULT_IDLE_MINUTES);
     }
 
     #[test]

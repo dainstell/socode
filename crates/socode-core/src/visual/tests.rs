@@ -324,3 +324,61 @@ fn dashboard_components_render_and_reject_invalid_data() {
         assert!(check(source).is_err(), "accepted {source}");
     }
 }
+
+#[test]
+fn canvas_shapes_take_opacity_radius_stroke_and_label_styles() {
+    let mut vm = runtime(
+        "return () => visual.canvas([
+            visual.rect(0, 0, 10, 10, {radius: 4, stroke: 2, opacity: .5}),
+            visual.circle(5, 5, 3, {stroke: 1}),
+            visual.label(5, 5, 'Hi', {size: 14, weight: 'semibold', align: 'center', background: 'accent', color: 'surface'}),
+            visual.image('step-one', 0, 0, 100, 50, {frame: true, radius: 8}),
+        ]);",
+    );
+    let Node::Canvas { shapes, .. } = vm.render().unwrap() else {
+        panic!("a canvas")
+    };
+    assert!(matches!(
+        shapes[0],
+        Shape::Rect { radius, stroke, opacity, .. } if radius == 4. && stroke == 2. && opacity == 0.5
+    ));
+    assert!(
+        matches!(shapes[1], Shape::Circle { stroke, opacity, .. } if stroke == 1. && opacity == 1.)
+    );
+    assert!(matches!(
+        &shapes[2],
+        Shape::Label {
+            size: Some(size),
+            weight: LabelWeight::Semibold,
+            align: LabelAlign::Center,
+            background: Some(ThemeColor::Accent),
+            color: ThemeColor::Surface,
+            ..
+        } if *size == 14.
+    ));
+    assert!(matches!(&shapes[3], Shape::Image { name, frame: true, .. } if name == "step-one"));
+
+    // Old trees without the new fields still read, fully opaque.
+    let old: Shape = serde_json::from_value(
+        json!({"kind": "rect", "x": 0, "y": 0, "width": 1, "height": 1, "color": "ink"}),
+    )
+    .unwrap();
+    assert!(
+        matches!(old, Shape::Rect { opacity, radius, stroke, .. } if opacity == 1. && radius == 0. && stroke == 0.)
+    );
+
+    for bad in [
+        "visual.rect(0, 0, 1, 1, {opacity: 2})",
+        "visual.rect(0, 0, 1, 1, {stroke: 40})",
+        "visual.label(0, 0, 'x', {size: 200})",
+        "visual.label(0, 0, 'x', {weight: 'heavy'})",
+        "visual.image('Not OK', 0, 0, 1, 1)",
+        "visual.rect(0, 0, 1, 1, {shadow: true})",
+    ] {
+        let source = format!("return () => visual.canvas([{bad}]);");
+        assert!(
+            VisualRuntime::new(&source).unwrap().render().is_err(),
+            "{bad}"
+        );
+    }
+}

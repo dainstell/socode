@@ -71,6 +71,8 @@ pub(crate) struct Inbox {
     sessions: Vec<Session>,
     focus: FocusHandle,
     search: Entity<Input>,
+    /// Narrows the people of the filter menu's author section.
+    author_search: Entity<Input>,
     comment: Entity<Input>,
     summary_scroll: ListState,
     summary_width: std::rc::Rc<std::cell::Cell<Pixels>>,
@@ -493,6 +495,8 @@ impl Inbox {
         // Each project has its own filters; a new one opens scoped to itself.
         state.open_project(&cwd, &projects);
         let search = cx.new(|cx| Input::field("Filter inbox", "Filter inbox", content(0.4), cx));
+        let author_search =
+            cx.new(|cx| Input::field("Search people", "Search people…", content(0.4), cx));
         let comment = cx.new(Input::inbox_comment);
         let connect_url = cx.new(|cx| Input::field("Instance URL", "https://", content(0.4), cx));
         let connect_email = cx.new(|cx| Input::field("Email", "you@example.com", content(0.4), cx));
@@ -505,6 +509,7 @@ impl Inbox {
         });
         let subscriptions = vec![
             cx.subscribe(&search, |_, _, _: &input::Changed, cx| cx.notify()),
+            cx.subscribe(&author_search, |_, _, _: &input::Changed, cx| cx.notify()),
             cx.subscribe(&comment, |this, _, _: &input::Changed, cx| {
                 let count = this.summary_scroll.item_count();
                 this.summary_scroll
@@ -580,6 +585,7 @@ impl Inbox {
             sessions: vec![],
             focus: cx.focus_handle(),
             search,
+            author_search,
             comment,
             summary_scroll: ListState::new(0, ListAlignment::Top, px(200.)),
             summary_width: Default::default(),

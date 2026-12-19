@@ -5,7 +5,8 @@
 use super::*;
 use crate::transcript::subagents::Subagent;
 use socode_core::provider::BackgroundTask;
-use std::collections::HashSet;
+use socode_core::provider::workflow::{self, AgentState, WorkflowAgent, WorkflowRun};
+use std::collections::{HashMap, HashSet};
 
 const ROW_HEIGHT: f32 = 38.;
 /// More rows than this scroll inside the card.
@@ -23,6 +24,10 @@ pub(super) struct BackgroundTasks {
     pub expanded: HashSet<String>,
     /// Tasks asked to stop, waiting for the provider to drop them.
     pub stopping: HashSet<String>,
+    /// Each Workflow task's agents, read from its transcript folder.
+    pub workflows: HashMap<String, WorkflowRun>,
+    /// Rereads the workflows' journals while any runs.
+    pub workflow_poll: Option<gpui::Task<()>>,
 }
 
 impl Conversation {
@@ -39,6 +44,7 @@ impl Conversation {
         (self.background.expanded).retain(|id| live.contains(id.as_str()));
         (self.background.stopping).retain(|id| live.contains(id.as_str()));
         self.background.tasks = tasks;
+        self.watch_workflows(cx);
         self.publish_subagents(cx);
         cx.notify();
     }
@@ -47,6 +53,64 @@ impl Conversation {
         self.background.tasks.clear();
         self.background.expanded.clear();
         self.background.stopping.clear();
+        self.background.workflows.clear();
+        self.background.workflow_poll = None;
+    }
+
+    /// A Workflow is one task to the provider; its agents show from the
+    /// run's journal, reread every second until the run ends.
+    fn watch_workflows(&mut self, cx: &mut Context<Self>) {
+        let tasks = &self.background.tasks;
+        (self.background.workflows)
+            .retain(|id, _| tasks.iter().any(|t| &t.id == id && t.workflow.is_some()));
+        if !tasks.iter().any(|task| task.workflow.is_some()) {
+            self.background.workflow_poll = None;
+            return;
+        }
+        if self.background.workflow_poll.is_some() {
+            return;
+        }
+        self.background.workflow_poll = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let Ok(dirs) = this.read_with(cx, |this, _| {
+                    (this.background.tasks.iter())
+                        .filter_map(|t| Some((t.id.clone(), t.workflow.clone()?)))
+                        .collect::<Vec<_>>()
+                }) else {
+                    break;
+                };
+                if dirs.is_empty() {
+                    break;
+                }
+                let runs = cx
+                    .background_executor()
+                    .spawn(async move {
+                        (dirs.into_iter())
+                            .map(|(id, dir)| (id, workflow::read_run(&dir)))
+                            .collect::<Vec<_>>()
+                    })
+                    .await;
+                let updated = this.update(cx, |this, cx| {
+                    let mut changed = false;
+                    for (id, run) in runs {
+                        let live = this.background.tasks.iter().any(|t| t.id == id);
+                        if live && this.background.workflows.get(&id) != Some(&run) {
+                            this.background.workflows.insert(id, run);
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        cx.notify();
+                    }
+                });
+                if updated.is_err() {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(1))
+                    .await;
+            }
+        }));
     }
 
     /// Only Claude stops one task and leaves the turn running.
@@ -145,7 +209,16 @@ impl Conversation {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(icon(if task.agent { "bot" } else { "terminal" }, 13.)),
+                    .child(icon(
+                        if task.workflow.is_some() {
+                            "git-branch"
+                        } else if task.agent {
+                            "bot"
+                        } else {
+                            "terminal"
+                        },
+                        13.,
+                    )),
             )
             .child(
                 div()
@@ -169,6 +242,15 @@ impl Conversation {
                                 .child(format!("$ {}", first_line(&command))),
                         )
                     })
+                    .when_some(self.workflow_progress(task), |d, progress| {
+                        d.child(
+                            div()
+                                .truncate()
+                                .text_size(px(11.))
+                                .text_color(content(0.4))
+                                .child(progress),
+                        )
+                    })
                     .when_some(owner.clone().filter(|_| !nested), |d, (_, name)| {
                         d.child(
                             div()
@@ -179,7 +261,7 @@ impl Conversation {
                         )
                     }),
             )
-            .child(live_clock(task))
+            .child(live_clock(&task.id, task.started_at))
             .children(stop)
             .child(
                 div()
@@ -279,12 +361,18 @@ impl Conversation {
         // A lone task folds into the header: its title takes the subtitle's
         // place and its clock sits at the end, so the card stays one row.
         let single = (count == 1).then(|| &tasks[0]);
-        let collapsible = count > 1;
+        // A lone Workflow's header stands for the run, its agents the rows.
+        let single_run = single
+            .and_then(|task| self.background.workflows.get(&task.id))
+            .filter(|run| !run.agents.is_empty());
+        let single_task = single.filter(|_| single_run.is_none());
+        let collapsible = count > 1 || single_run.is_some();
         let collapsed = collapsible && self.background.collapsed;
-        let title = if count == 1 {
-            "Running in background".to_owned()
-        } else {
-            format!("{count} tasks running in background")
+        let title = match single_run.map(WorkflowRun::running) {
+            Some(1) => "1 agent running in background".to_owned(),
+            Some(running) if running > 1 => format!("{running} agents running in background"),
+            _ if count == 1 => "Running in background".to_owned(),
+            _ => format!("{count} tasks running in background"),
         };
         let agent = Kind::from_id(&self.summary.provider).label();
         let header = div()
@@ -304,7 +392,7 @@ impl Conversation {
                 }))
             })
             // A lone task's header is its row: a click opens it.
-            .when_some(single.cloned(), |d, task| {
+            .when_some(single_task.cloned(), |d, task| {
                 d.cursor_pointer().on_click(
                     cx.listener(move |this, _, _, cx| this.open_background_task(&task, cx)),
                 )
@@ -334,7 +422,10 @@ impl Conversation {
                     .truncate()
                     .text_color(content(0.35))
                     .child(if let Some(task) = single {
-                        task.description.clone()
+                        match self.workflow_progress(task) {
+                            Some(progress) => format!("{progress} · {}", task.description),
+                            None => task.description.clone(),
+                        }
                     } else if collapsed {
                         tasks
                             .iter()
@@ -345,7 +436,9 @@ impl Conversation {
                         format!("{agent} continues when they finish")
                     }),
             )
-            .when_some(single, |d, task| d.child(live_clock(task)))
+            .when_some(single, |d, task| {
+                d.child(live_clock(&task.id, task.started_at))
+            })
             .when_some(single.filter(|_| self.can_stop_task()), |d, task| {
                 d.child(self.stop_button(task, cx))
             })
@@ -376,16 +469,29 @@ impl Conversation {
             .id("background-tasks-rows")
             .max_h(px(ROW_HEIGHT * VISIBLE_ROWS))
             .overflow_y_scroll()
-            .children(nest(tasks).into_iter().map(|(task, nested)| {
-                let row = self.background_row(task, nested, &subagents, can_stop, cx);
-                self.background.motion.row(&task.id, row, row_width, window)
+            .children(nest(tasks).into_iter().flat_map(|(task, nested)| {
+                let mut rows = Vec::new();
+                if single_run.is_none() {
+                    let row = self.background_row(task, nested, &subagents, can_stop, cx);
+                    rows.push(self.background.motion.row(&task.id, row, row_width, window));
+                }
+                if let Some(run) = self.background.workflows.get(&task.id) {
+                    let indent = single_run.is_none();
+                    rows.extend(
+                        running_first(&run.agents)
+                            .map(|agent| workflow_agent_row(task, agent, indent)),
+                    );
+                }
+                rows
             }));
         let card = composer_shelf::card("background-tasks-card", self.classic_layout)
             .role(Role::Group)
             .aria_label("Background tasks")
             .child(header)
             .when(
-                !collapsed && single.is_none_or(|task| self.background.expanded.contains(&task.id)),
+                !collapsed
+                    && (single_run.is_some()
+                        || single.is_none_or(|task| self.background.expanded.contains(&task.id))),
                 |d| d.child(rows),
             );
         composer_shelf::shelf("background-tasks")
@@ -393,6 +499,104 @@ impl Conversation {
             .child(self.background.motion.card(card, card_width, window))
             .into_any_element()
     }
+}
+
+impl Conversation {
+    /// A Workflow task's line: its phase and how many agents are done.
+    fn workflow_progress(&self, task: &BackgroundTask) -> Option<String> {
+        let run = self.background.workflows.get(&task.id)?;
+        if run.agents.is_empty() {
+            return None;
+        }
+        let done = format!("{}/{} agents done", run.done(), run.agents.len());
+        Some(match run.phase() {
+            Some(phase) => format!("{phase} · {done}"),
+            None => done,
+        })
+    }
+}
+
+/// Working agents on top, so the card's first rows show what still runs.
+fn running_first(agents: &[WorkflowAgent]) -> impl Iterator<Item = &WorkflowAgent> {
+    let running = |a: &&WorkflowAgent| a.state == AgentState::Running;
+    (agents.iter().filter(running)).chain(agents.iter().filter(move |a| !running(a)))
+}
+
+/// One agent of a Workflow run: its label and phase, what it is doing, and
+/// its clock until it finishes.
+fn workflow_agent_row(task: &BackgroundTask, agent: &WorkflowAgent, indent: bool) -> AnyElement {
+    let status: AnyElement = match agent.state {
+        AgentState::Running => live_clock(
+            &format!("{}-{}", task.id, agent.id),
+            agent.started_at.unwrap_or(task.started_at),
+        )
+        .into_any_element(),
+        AgentState::Done => icon("check", 12.)
+            .text_color(gpui::rgb(LIVE))
+            .into_any_element(),
+        AgentState::Failed => icon("close", 12.)
+            .text_color(gpui::rgb(0xf87171))
+            .into_any_element(),
+    };
+    let line = match agent.state {
+        AgentState::Running => agent.activity.clone(),
+        AgentState::Done => Some("Done".to_owned()),
+        AgentState::Failed => Some("Failed".to_owned()),
+    };
+    let name = match &agent.phase {
+        Some(phase) => format!("{} · {phase}", agent.label),
+        None => agent.label.clone(),
+    };
+    div()
+        .id(SharedString::from(format!(
+            "background-workflow-{}-{}",
+            task.id, agent.id
+        )))
+        .debug_selector({
+            let id = agent.id.clone();
+            move || format!("background-workflow-agent-{id}")
+        })
+        .role(Role::ListItem)
+        .aria_label(format!("Workflow agent: {}", agent.label))
+        .min_h(px(ROW_HEIGHT))
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .border_t_1()
+        .border_color(content(0.05))
+        .when(indent, |d| d.pl(px(NESTED_INDENT)))
+        .when(agent.state != AgentState::Running, |d| d.opacity(0.6))
+        .child(
+            div()
+                .size(px(24.))
+                .flex_shrink_0()
+                .rounded(px(7.))
+                .bg(content(0.07))
+                .text_color(content(0.6))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon("bot", 13.)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(div().truncate().text_color(content(0.8)).child(name))
+                .when_some(line, |d, line| {
+                    d.child(
+                        div()
+                            .truncate()
+                            .text_size(px(11.))
+                            .text_color(content(0.4))
+                            .child(line),
+                    )
+                }),
+        )
+        .child(div().pr(px(4.)).child(status))
+        .into_any_element()
 }
 
 /// The subagent behind an agent task: its spawning call or its task id.
@@ -431,10 +635,9 @@ fn nest(tasks: &[BackgroundTask]) -> Vec<(&BackgroundTask, bool)> {
 }
 
 /// Elapsed time beside a breathing green dot.
-fn live_clock(task: &BackgroundTask) -> impl IntoElement {
-    let started_at = task.started_at;
+fn live_clock(id: &str, started_at: u64) -> impl IntoElement {
     crate::pulse::looping(
-        SharedString::from(format!("background-clock-{}", task.id)),
+        SharedString::from(format!("background-clock-{id}")),
         std::time::Duration::from_millis(2_000),
         crate::pulse::Rate::Low,
         move |phase| {
@@ -509,6 +712,7 @@ mod tests {
             started_at: socode_core::time::now_ms(),
             tool_use_id: None,
             parent: None,
+            workflow: None,
         }
     }
 
@@ -579,6 +783,73 @@ mod tests {
         window
             .update(visual, |view, _, cx| {
                 assert_eq!(view.open_subagent_id(cx).as_deref(), Some("agent-call"));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_workflows_agents_show_as_rows_and_follow_its_journal(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("journal.jsonl");
+        let started = [
+            r#"{"type":"launched"}"#,
+            r#"{"type":"started","agentId":"a1","label":"analyse:1","phase":"Analyse"}"#,
+            r#"{"type":"started","agentId":"a2","label":"analyse:2","phase":"Analyse"}"#,
+        ]
+        .join("\n");
+        std::fs::write(&journal, format!("{started}\n")).unwrap();
+        let (window, _) = busy_conversation(cx);
+        window
+            .update(cx, |view, _, cx| {
+                cx.set_reduce_motion(true);
+                let mut run = task("wf", false);
+                run.command = None;
+                run.workflow = Some(dir.path().to_path_buf());
+                view.set_background(vec![run], cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+        assert!(
+            visual
+                .debug_bounds("background-workflow-agent-a1")
+                .is_some()
+        );
+        assert!(
+            visual
+                .debug_bounds("background-workflow-agent-a2")
+                .is_some()
+        );
+        assert!(
+            visual.debug_bounds("background-task-wf").is_none(),
+            "a lone workflow's header stands for its row"
+        );
+
+        let done = r#"{"type":"result","agentId":"a1","result":{}}"#;
+        std::fs::write(&journal, format!("{started}\n{done}\n")).unwrap();
+        visual
+            .executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        visual.run_until_parked();
+        window
+            .update(visual, |view, _, _| {
+                let run = &view.background.workflows["wf"];
+                assert_eq!((run.done(), run.running()), (1, 1));
+                assert_eq!(
+                    view.workflow_progress(&view.background.tasks[0]).as_deref(),
+                    Some("Analyse · 1/2 agents done")
+                );
+            })
+            .unwrap();
+
+        window
+            .update(visual, |view, _, cx| view.set_background(Vec::new(), cx))
+            .unwrap();
+        window
+            .update(visual, |view, _, _| {
+                assert!(view.background.workflows.is_empty());
+                assert!(view.background.workflow_poll.is_none());
             })
             .unwrap();
     }

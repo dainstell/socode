@@ -12,7 +12,7 @@ use crate::sprint_board::start_dialog::{
     DialogEvent, GitStep, Launch, OpenChat, Seed, Setup, StartDialog, git_step,
 };
 use crate::worktree_switcher::WorktreeFocus;
-use socode_core::integrations::{Tracker, start::CardLinks};
+use socode_core::integrations::start::CardLinks;
 use socode_core::worktree;
 use std::path::{Path, PathBuf};
 
@@ -100,7 +100,10 @@ impl Shell {
             Some((card, sprint)) => (Some(card), sprint),
             None => (None, None),
         };
+        let provider =
+            (card.as_ref()).map_or(crate::sprint_board::FALLBACK_PROVIDER, |c| c.provider);
         let seed = Seed {
+            provider,
             title: card.as_ref().map(|c| c.title.clone()).unwrap_or_default(),
             item_id,
             board_id,
@@ -119,6 +122,8 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let seed = Seed {
+            // The Inbox's cards are monday.com items.
+            provider: socode_core::integrations::Provider::Monday,
             item_id: if item.number > 0 {
                 item.number.to_string()
             } else {
@@ -367,8 +372,14 @@ impl Shell {
             let writes =
                 plan.set_status.is_some() || plan.assign.is_some() || plan.update.is_some();
             if writes {
-                match crate::sprint_board::live_client() {
-                    Err(error) => problems.push(format!("monday.com was not updated. {error}")),
+                match crate::sprint_board::live_client(
+                    plan.provider,
+                    Some(Path::new(&launch.project)),
+                ) {
+                    Err(error) => problems.push(format!(
+                        "{} was not updated. {error}",
+                        plan.provider.label()
+                    )),
                     Ok(client) => {
                         if let Some(status) = &plan.set_status
                             && let Err(error) = client.set_status(

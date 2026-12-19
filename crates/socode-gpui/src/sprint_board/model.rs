@@ -69,6 +69,10 @@ pub(crate) struct SprintPrefs {
     pub lanes: BTreeMap<String, LaneLayout>,
     /// The My sprint panel is in the right panel's strip.
     pub panel: bool,
+    /// Projects whose mode bar leaves Sprint out though they have a board
+    /// ("Hide Sprint" in the mode menu).
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub hidden: BTreeSet<String>,
 }
 
 /// A monday view pinned as a board's default: its id, and its name for
@@ -577,12 +581,13 @@ pub(crate) fn step(columns: &[Vec<String>], current: Option<&str>, step: Step) -
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use socode_core::integrations::sprint::Summary;
 
     pub(crate) fn card(id: &str, title: &str, status: Option<&str>) -> Card {
         Card {
+            provider: socode_core::integrations::Provider::Monday,
             id: id.into(),
             board_id: "b".into(),
             title: title.into(),
@@ -607,6 +612,7 @@ mod tests {
             sprint_name: None,
             subitems: 0,
             updated_at: None,
+            number: None,
         }
     }
 

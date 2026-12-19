@@ -10,7 +10,7 @@
 use super::*;
 use crate::database::LinkState;
 use socode_core::db::{
-    DataSource, DataSourceStore, McpAccess,
+    AgentAccess, DataSource, DataSourceStore, McpAccess,
     discover::{self, Found},
     tunnel::{self, TunnelState},
 };
@@ -227,6 +227,7 @@ impl Shell {
         if cfg!(test) {
             return;
         }
+        self.listen_for_database_asks(window, cx);
         let Ok(activity) = db_bridge::activity() else {
             return;
         };
@@ -421,14 +422,15 @@ impl Shell {
                     .icon("response-copy"),
             );
         }
-        for access in McpAccess::ALL {
+        let current = AgentAccess::of(source);
+        for access in AgentAccess::ALL {
             items.push(
                 MenuAction::new(
-                    format!("mcp:{}:{id}", access.badge()),
+                    format!("mcp:{}:{id}", access.key()),
                     format!("Agents: {}", access.label()),
                 )
                 .icon("bot")
-                .checked(source.mcp == access),
+                .checked(current == access),
             );
         }
         items.push(MenuAction::new(format!("edit:{id}"), "Edit…").icon("pencil-edit"));
@@ -463,7 +465,7 @@ impl Shell {
                     .icon("circle-dot")
                     .icon_color(status.color())
                     .description(detail.join(" · "))
-                    .badge(source.mcp.badge())
+                    .badge(AgentAccess::of(source).badge())
                     .submenu(self.source_actions(source, &status))
                     .into(),
             );
@@ -488,6 +490,15 @@ impl Shell {
         );
         let visible = sources.iter().filter(|s| s.mcp != McpAccess::Off).count();
         let writable = sources.iter().filter(|s| s.mcp == McpAccess::Write).count();
+        let unasked = sources
+            .iter()
+            .filter(|s| AgentAccess::of(s) == AgentAccess::WriteUnasked)
+            .count();
+        let writable = if unasked > 0 {
+            format!("{writable} writable ({unasked} without asking)")
+        } else {
+            format!("{writable} writable")
+        };
         let calls: u64 = sources
             .iter()
             .filter_map(|s| self.db_footer.stats.get(&s.id))
@@ -496,7 +507,7 @@ impl Shell {
         if !sources.is_empty() {
             items.push(MenuItem::Note(
                 format!(
-                    "Agents (socode_db): {visible} of {} source{} visible, {writable} writable · \
+                    "Agents (socode_db): {visible} of {} source{} visible, {writable} · \
                      {calls} call{} this run.",
                     sources.len(),
                     if sources.len() == 1 { "" } else { "s" },
@@ -592,10 +603,10 @@ impl Shell {
                 }
             }
             "mcp" => {
-                let Some((badge, id)) = rest.split_once(':') else {
+                let Some((key, id)) = rest.split_once(':') else {
                     return;
                 };
-                let Some(access) = McpAccess::ALL.into_iter().find(|a| a.badge() == badge) else {
+                let Some(access) = AgentAccess::ALL.into_iter().find(|a| a.key() == key) else {
                     return;
                 };
                 let view = self.ensure_database(window, cx);

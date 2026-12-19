@@ -101,6 +101,69 @@ impl McpAccess {
     }
 }
 
+/// The agent access a picker offers: [`McpAccess`] with writes split into
+/// asked and unasked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AgentAccess {
+    Off,
+    Read,
+    /// Writes, each approved by the user in SOCode.
+    Write,
+    /// Writes without asking: only when the user picks it.
+    WriteUnasked,
+}
+
+impl AgentAccess {
+    pub const ALL: [Self; 4] = [Self::Off, Self::Read, Self::Write, Self::WriteUnasked];
+
+    pub fn of(source: &DataSource) -> Self {
+        match source.mcp {
+            McpAccess::Off => Self::Off,
+            McpAccess::Read => Self::Read,
+            McpAccess::Write if source.mcp_write_unasked => Self::WriteUnasked,
+            McpAccess::Write => Self::Write,
+        }
+    }
+
+    pub fn apply(self, source: &mut DataSource) {
+        source.mcp = match self {
+            Self::Off => McpAccess::Off,
+            Self::Read => McpAccess::Read,
+            Self::Write | Self::WriteUnasked => McpAccess::Write,
+        };
+        source.mcp_write_unasked = self == Self::WriteUnasked;
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Read => "Read",
+            Self::Write => "Read & write, ask first",
+            Self::WriteUnasked => "Read & write, never ask",
+        }
+    }
+
+    /// A stable key for action ids.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::WriteUnasked => "write-unasked",
+        }
+    }
+
+    /// The footer's short badge.
+    pub fn badge(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Read => "ro",
+            Self::Write => "rw",
+            Self::WriteUnasked => "rw!",
+        }
+    }
+}
+
 /// The program that makes a remote server reachable on the source's local
 /// port (`127.0.0.1:<DataSource::port>`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -200,6 +263,10 @@ pub struct DataSource {
     pub tunnel: Option<Tunnel>,
     /// What agents may do with this source.
     pub mcp: McpAccess,
+    /// With [`McpAccess::Write`], agents' writes run without the user
+    /// approving each one in SOCode. Off unless the user picks it, whatever
+    /// the session's own permission mode.
+    pub mcp_write_unasked: bool,
     /// Redis: what splits key names into folders in the tree; empty is `:`.
     pub key_separator: String,
     /// A production server: destructive actions ask for its name to be typed.
@@ -247,6 +314,7 @@ impl Default for DataSource {
             tls: false,
             tunnel: None,
             mcp: McpAccess::Read,
+            mcp_write_unasked: false,
             key_separator: String::new(),
             production: false,
             key_groups: Vec::new(),

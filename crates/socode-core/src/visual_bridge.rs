@@ -66,9 +66,13 @@ visual.input(label,value,onChange,{placeholder?}), select(label,options,selected
 Input handlers receive a string (up to 4096 bytes); select handlers receive an index.
 Select and input labels are not shown: make options and placeholders self-explanatory.
 visual.canvas(shapes,{width?,height?})
-Canvas shapes: visual.rect(x,y,w,h,{color?}), circle(x,y,r,{color?}),
-line(x1,y1,x2,y2,{color?,width?}), polyline([[x,y],...],{color?,width?}),
-label(x,y,text,{color?}).
+Canvas shapes: visual.rect(x,y,w,h,{color?,radius?,stroke?,opacity?}),
+circle(x,y,r,{color?,stroke?,opacity?}), line(x1,y1,x2,y2,{color?,width?,opacity?}),
+polyline([[x,y],...],{color?,width?,opacity?}),
+label(x,y,text,{color?,size?,weight?,align?,background?,opacity?}).
+stroke draws an outline of that width instead of the fill; opacity is 0–1.
+A label's y is its top; weight is regular|medium|semibold|bold, align is
+left|center|right around x, and background sets it on a pill.
 visual.scene(objects,{width?,height?,camera?})
 Scene objects: visual.object({kind:'box'|'sphere'|'cylinder'|'cone'|'plane'},
 {position:[x,y,z],rotation:[x,y,z],scale:[x,y,z],color:'accent'}).
@@ -78,7 +82,8 @@ Camera: {eye:[5,4,6],target:[0,0,0],fov:45}. Use controls and state to change
 geometry or camera; every handler rerenders. State is local to this visual.
 
 Style is inherited from the app. Use semantic colors only: ink, muted, faint,
-accent, positive, negative, warning, series1 through series6. Text sizes are
+accent, positive, negative, warning, series1 through series6, and surface
+(the opaque background, for panels and text on a colored pill). Text sizes are
 caption, small, body, subtitle, title, hero. Choose clear labels and restrained
 headings, use row/column/grid layouts, and allow the host width to determine
 layout. Use gaps around 8–16 and chart/canvas/scene heights around 220–360.

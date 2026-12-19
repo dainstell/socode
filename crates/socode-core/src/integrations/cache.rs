@@ -72,10 +72,27 @@ impl Cache {
         self.write(&board_file(&snapshot.schema.id), snapshot)
     }
 
+    /// Something else a provider keeps (Linear's cycles), by `name`.
+    pub fn json<T: DeserializeOwned>(&self, name: &str) -> Option<T> {
+        self.read(&json_file(name))
+    }
+
+    pub fn save_json<T: Serialize>(&self, name: &str, value: &T) -> Result<(), String> {
+        self.write(&json_file(name), value)
+    }
+
     /// Forgets everything, as on disconnect: the next account may see other boards.
     pub fn clear(&self) {
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+fn json_file(name: &str) -> String {
+    let safe: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .collect();
+    format!("{safe}.json")
 }
 
 fn board_file(id: &str) -> String {

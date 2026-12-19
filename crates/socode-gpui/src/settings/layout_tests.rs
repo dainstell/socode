@@ -540,7 +540,10 @@ fn a_project_board_binding_saves_to_the_shared_project_file(cx: &mut TestAppCont
             assert!(matches!(&view.integrations.notice, Some(Ok(_))));
         })
         .unwrap();
-    let saved = ProjectIntegrations::load(project.path()).monday.unwrap();
+    let saved = ProjectIntegrations::load(project.path())
+        .into_binding()
+        .unwrap()
+        .1;
     assert_eq!(
         (saved.board.as_str(), saved.board_name.as_str()),
         ("9", "Sprint")
@@ -552,7 +555,7 @@ fn a_project_board_binding_saves_to_the_shared_project_file(cx: &mut TestAppCont
     window
         .update(visual, |view, _, cx| view.save_monday_binding(true, cx))
         .unwrap();
-    assert_eq!(ProjectIntegrations::load(project.path()).monday, None);
+    assert_eq!(ProjectIntegrations::load(project.path()).binding(), None);
 }
 
 #[gpui::test]
@@ -665,7 +668,10 @@ fn sprint_source_role_overrides_and_the_branch_prefix_round_trip(cx: &mut TestAp
             .debug_bounds("settings-select-monday-sprints-board")
             .is_some()
     );
-    let saved = ProjectIntegrations::load(project.path()).monday.unwrap();
+    let saved = ProjectIntegrations::load(project.path())
+        .into_binding()
+        .unwrap()
+        .1;
     assert_eq!(
         saved.sprint_source,
         Some(SprintSource::DevBoards {
@@ -694,4 +700,153 @@ fn sprint_source_role_overrides_and_the_branch_prefix_round_trip(cx: &mut TestAp
     assert_eq!(StartPrefs::load(data.path()).name_prefix, "YCY/NewFeature");
     let file = std::fs::read_to_string(ProjectIntegrations::path(project.path())).unwrap();
     assert!(!file.contains("YCY"), "{file}");
+}
+
+#[gpui::test]
+fn performance_keeps_the_idle_agent_choices_and_saves_a_picked_timeout(cx: &mut TestAppContext) {
+    assert!(
+        model::GROUPS
+            .iter()
+            .any(|(_, sections)| sections.contains(&Section::Performance))
+    );
+    for (query, setting) in [
+        ("idle agents", "idle-agents"),
+        ("timeout", "idle-agent-timeout"),
+        ("faster follow-up", "idle-agents"),
+    ] {
+        assert!(
+            model::search(query, "")
+                .iter()
+                .any(|r| r.section == Section::Performance && r.setting == Some(setting)),
+            "{query}"
+        );
+    }
+    let window = window(Section::Performance, cx);
+    let visual = &mut VisualTestContext::from_window(window.into(), cx);
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("settings-select-idle-agents").is_some());
+    let changed = std::rc::Rc::new(RefCell::new(Vec::new()));
+    let seen = changed.clone();
+    window
+        .update(visual, |_, _, cx| {
+            cx.subscribe_self(move |_, event: &SettingsEvent, _| {
+                if let SettingsEvent::Changed(prefs) = event {
+                    seen.borrow_mut().push(prefs.idle_agent_minutes);
+                }
+            })
+            .detach();
+        })
+        .unwrap();
+    let menu = visual
+        .debug_bounds("settings-select-idle-agent-timeout")
+        .unwrap();
+    visual.simulate_click(menu.center(), Default::default());
+    visual.run_until_parked();
+    // "Never" is the last of the eight choices.
+    assert_eq!(IDLE_TIMEOUT_CHOICES.len(), 8);
+    assert_eq!(IDLE_TIMEOUT_CHOICES[7].0, 0);
+    let option = visual
+        .debug_bounds("settings-option-idle-agent-timeout-7")
+        .expect("the menu lists Never");
+    visual.simulate_click(option.center(), Default::default());
+    visual.run_until_parked();
+    assert_eq!(*changed.borrow(), [0]);
+}
+
+#[gpui::test]
+fn a_project_can_work_from_a_linear_team_beside_its_monday_board(cx: &mut TestAppContext) {
+    use socode_core::integrations::{
+        BoardSchema, Column, ProjectIntegrations, Provider, StatusOption, TrackerBinding,
+    };
+    let project = tempfile::tempdir().unwrap();
+    let path = project.path().to_string_lossy().into_owned();
+    let mut config = ProjectIntegrations::default();
+    config.set_binding(
+        Provider::Monday,
+        Some(TrackerBinding {
+            board: "9".into(),
+            board_name: "Sprint".into(),
+            ..Default::default()
+        }),
+    );
+    config.save(project.path()).unwrap();
+    let window = window(Section::Integrations, cx);
+    let visual = &mut VisualTestContext::from_window(window.into(), cx);
+    window
+        .update(visual, |view, _, cx| {
+            view.selected_project = path.clone();
+            view.ctx.projects = vec![(path.clone(), "acme".into())];
+            view.integrations.monday = Some(socode_core::inbox::Status {
+                connected: true,
+                ..Default::default()
+            });
+            view.ctx
+                .inbox_connections
+                .insert("linear".into(), (true, "Connected".into()));
+            cx.notify();
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(
+        visual
+            .debug_bounds("settings-select-project-tracker")
+            .is_some()
+    );
+    window
+        .update(visual, |view, _, cx| {
+            assert_eq!(view.integrations.provider, Provider::Monday);
+            assert_eq!(view.integrations.draft.board, "9");
+            view.choose_provider(Provider::Linear, cx);
+            assert!(view.integrations.saved.is_none() && view.integrations.draft.board.is_empty());
+            view.integrations.teams = Some((
+                Provider::Linear,
+                Ok(vec![socode_core::inbox::OptionRow {
+                    id: "t1".into(),
+                    name: "Engineering".into(),
+                    key: "ENG".into(),
+                }]),
+            ));
+            view.choose_monday_board("t1".into(), cx);
+            view.integrations.schema = Some(BoardSchema {
+                id: "t1".into(),
+                name: "Engineering".into(),
+                columns: vec![Column {
+                    id: "status".into(),
+                    title: "Status".into(),
+                    kind: "status".into(),
+                }],
+                statuses: vec![(
+                    "status".into(),
+                    vec![StatusOption {
+                        label: "Done".into(),
+                        color: None,
+                        done: true,
+                    }],
+                )],
+                ..Default::default()
+            });
+            cx.notify();
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(
+        visual
+            .debug_bounds("settings-select-monday-sprint-source")
+            .is_none(),
+        "a team's sprints are its cycles"
+    );
+    window
+        .update(visual, |view, _, cx| {
+            assert_eq!(view.integrations.draft.board_name, "Engineering");
+            view.save_monday_binding(false, cx);
+            assert!(matches!(&view.integrations.notice, Some(Ok(_))));
+            // Back to monday.com: its binding is still there.
+            view.choose_provider(Provider::Monday, cx);
+            assert_eq!(view.integrations.draft.board, "9");
+        })
+        .unwrap();
+    let saved = ProjectIntegrations::load(project.path());
+    let (provider, binding) = saved.binding().unwrap();
+    assert_eq!((provider, binding.board.as_str()), (Provider::Linear, "t1"));
+    assert_eq!(saved.binding_of(Provider::Monday).unwrap().board, "9");
 }

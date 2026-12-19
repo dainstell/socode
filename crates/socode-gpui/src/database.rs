@@ -2746,6 +2746,8 @@ impl DatabaseView {
         self.spawn_db(cx, work, move |this, out, cx| {
             match out {
                 Some(Ok((conn, schemas, catalog, redis_dbs))) => {
+                    // The user connected: agents need not ask to, either.
+                    socode_core::db_bridge::allow_connect(&key);
                     let is_redis = redis_dbs.is_some();
                     if let Some(dbs) = redis_dbs {
                         this.set_redis_dbs(&key, dbs);

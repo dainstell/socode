@@ -157,6 +157,17 @@ impl ApprovalNotices {
     pub(crate) fn is_empty(&self) -> bool {
         self.notices.is_empty()
     }
+    /// How many approval and question cards show.
+    pub(crate) fn len(&self) -> usize {
+        self.notices.len()
+    }
+    /// The requests the cards show, so a minimized stack can unfold for a
+    /// new one.
+    pub(crate) fn keys(&self) -> HashSet<InputKey> {
+        (self.notices.iter())
+            .map(|(session, input)| session.key(input))
+            .collect()
+    }
 }
 impl Render for ApprovalNotices {
     fn render(&mut self, _: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -307,5 +318,42 @@ impl Render for ApprovalNotices {
                             })
                     }),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(id: &str, request: &str) -> SessionInputs {
+        SessionInputs {
+            session_id: id.into(),
+            title: id.into(),
+            provider: "claude".into(),
+            harness: "claude".into(),
+            pending: vec![PendingInput {
+                request_id: request.into(),
+                kind: InputKind::Approval,
+                label: "Run a command".into(),
+            }],
+            inbox_ask: false,
+            orchestration_worker: false,
+            conversation_focused: false,
+        }
+    }
+
+    #[gpui::test]
+    fn cards_name_the_requests_they_show(cx: &mut gpui::TestAppContext) {
+        let notices = cx.new(|_| ApprovalNotices::default());
+        let both = vec![session("a", "1"), session("b", "2")];
+        notices.update(cx, |n, cx| n.sync(&both, |_, _| true, cx));
+        let keys = notices.read_with(cx, |n, _| n.keys());
+        assert_eq!(notices.read_with(cx, |n, _| n.len()), 2);
+        assert_eq!(
+            keys,
+            both.iter()
+                .map(|s| s.key(&s.pending[0]))
+                .collect::<HashSet<_>>()
+        );
     }
 }

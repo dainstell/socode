@@ -7,10 +7,11 @@ above the project spaces):
 - **Dev**: the workspace as it always was: projects, chats, editors, terminals.
 - **Browser**: a browser in the manner of Arc, for reading, research and
   everyday browsing, with the agents one keystroke away.
-- **Sprint**: the project's monday.com sprint as a kanban
-  ([sprint-board.md](sprint-board.md)). Optional: a new bar shows Dev and
-  Browser only, and Sprint is added from the mode menu ("Show Sprint" or
-  the bar's `+`). Without it the same board opens as a Dev tab.
+- **Sprint**: the project's sprint as a kanban
+  ([sprint-board.md](sprint-board.md)). It is the project's: the bar shows
+  it while the project in front has a sprint board (a tracker binding or
+  a board picked for it), unless that project hid it ("Hide Sprint").
+  Without it the same board opens as a Dev tab.
 
 The bar holds up to four modes. A button's context menu moves it left or
 right, hides it (one mode always stays) and shows hidden ones; a `+` at the
@@ -702,8 +703,9 @@ goes to Dev mode. See [sprint-board.md](sprint-board.md) for the board.
 
 "Open Sprint board" (the command palette, View → Sprint Board, the Inbox's
 "Show on Sprint board", an old monday note) switches to Sprint mode when the
-bar shows it, and otherwise opens the board as a Dev tab
-(`Shell::open_sprint_board`).
+project's bar shows it, and otherwise opens the board as a Dev tab
+(`Shell::open_sprint_board`). Bringing a project without it to the front
+leaves Sprint mode for the bar's first mode.
 
 ## Colour
 

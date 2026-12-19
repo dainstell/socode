@@ -255,8 +255,11 @@ impl KanbanBoard {
         let Some(source) = (self.board.tasks.iter())
             .find(|t| t.id == id)
             .and_then(|t| t.source.clone())
-            .filter(|s| s.provider == "monday" && !s.item_id.is_empty())
+            .filter(|s| !s.item_id.is_empty())
         else {
+            return;
+        };
+        let Some(provider) = crate::sprint_board::provider_named(&source.provider) else {
             return;
         };
         if self.inspector.as_ref().is_some_and(|i| i.task == id) {
@@ -264,7 +267,14 @@ impl KanbanBoard {
         }
         let (data_dir, project) = (self.data_dir.clone(), self.project.clone());
         let view = cx.new(|cx| {
-            CardDetail::standalone(source.item_id, source.board_id, data_dir, project, cx)
+            CardDetail::standalone(
+                provider,
+                source.item_id,
+                source.board_id,
+                data_dir,
+                project,
+                cx,
+            )
         });
         let events = cx.subscribe(
             &view,
@@ -279,6 +289,7 @@ impl KanbanBoard {
                 }),
                 // The task keeps its own title; the sheet shows monday's.
                 card_detail::Event::Changed { .. }
+                | card_detail::Event::Delete { .. }
                 | card_detail::Event::Edit { .. }
                 | card_detail::Event::Notice(_) => {}
             },
@@ -1376,17 +1387,21 @@ impl KanbanBoard {
     }
 }
 
-/// The mark of a card made from a monday item; clicking it opens the item
-/// on monday.com (a click on the card opens it in the inspector).
+/// The mark of a card made from a tracker's item; clicking it opens the
+/// item in its tracker (a click on the card opens it in the inspector).
 fn source_badge(task: &str, source: TaskSource) -> AnyElement {
     let task = task.to_owned();
     let url = source.url.clone();
+    let provider = crate::sprint_board::provider_named(&source.provider);
+    let open = provider.map_or("Open the item", |p| {
+        crate::sprint_board::provider_labels(p).open_card
+    });
     let badge = div()
         .id("kanban-source")
         .debug_selector(move || format!("kanban-source-{task}"))
         .role(Role::Link)
-        .aria_label("Open in monday.com")
-        .tooltip(tip("Open in monday.com"))
+        .aria_label(open)
+        .tooltip(tip(open))
         .h(px(18.))
         .px_1p5()
         .rounded_sm()
@@ -1398,12 +1413,14 @@ fn source_badge(task: &str, source: TaskSource) -> AnyElement {
         .text_color(content(0.6))
         .hover(|s| s.bg(content(0.12)).text_color(content(1.)))
         .cursor_pointer()
-        .child(icon("inbox-monday", 10.).text_color(content(0.7)))
-        .child(if source.provider == "monday" {
-            "monday".to_owned()
-        } else {
-            source.provider.clone()
-        })
+        .child(
+            icon(
+                provider.map_or("inbox-monday", crate::sprint_board::provider_icon),
+                10.,
+            )
+            .text_color(content(0.7)),
+        )
+        .child(source.provider.clone())
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .when(!url.is_empty(), |d| {
             d.on_click(move |_, _, cx| {

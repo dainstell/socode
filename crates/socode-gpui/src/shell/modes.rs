@@ -180,10 +180,7 @@ impl Shell {
     /// user on screen (docs/native/modes.md §Switching). Users are picked
     /// by pulling Browser's sidebar down, not by swiping.
     pub(super) fn mode_stops(&self) -> Stops {
-        Stops::new(
-            &self.workspace.mode_bar.shown,
-            self.workspace.browse.active_user(),
-        )
+        Stops::new(&self.bar_modes(), self.workspace.browse.active_user())
     }
 
     /// The stop on screen: the mode's, for Browser the user on screen's.
@@ -360,22 +357,20 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(mode) = self.workspace.mode_bar.shown.get(ix).copied() {
+        if let Some(mode) = self.bar_modes().get(ix).copied() {
             self.set_mode(mode, window, cx);
         }
     }
 
     /// The bar's next (`1`) or previous (`-1`) mode, wrapping.
     pub(super) fn step_mode(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
-        let shown = &self.workspace.mode_bar.shown;
+        let shown = self.bar_modes();
         let count = shown.len() as isize;
         if count < 2 {
             return;
         }
-        let ix = self
-            .workspace
-            .mode_bar
-            .index(self.workspace.mode)
+        let ix = (shown.iter())
+            .position(|m| *m == self.workspace.mode)
             .unwrap_or(0) as isize;
         let next = (ix + step).rem_euclid(count) as usize;
         self.switch_mode_at(next, window, cx);
@@ -487,7 +482,8 @@ impl Shell {
 
     pub(super) fn mode_menu(&self, mode: AppMode) -> (SharedString, Vec<MenuItem>, f32, MenuStyle) {
         let bar = &self.workspace.mode_bar;
-        let ix = bar.index(mode).unwrap_or(0);
+        let shown = self.bar_modes();
+        let ix = shown.iter().position(|m| *m == mode).unwrap_or(0);
         let mut items: Vec<MenuItem> = Vec::new();
         if self.workspace.mode != mode {
             items.push(
@@ -505,14 +501,20 @@ impl Shell {
                 .into(),
             MenuAction::new("right", "Move Right")
                 .icon("arrow-right-2")
-                .disabled(ix + 1 >= bar.shown.len())
+                .disabled(ix + 1 >= shown.len())
                 .into(),
             MenuAction::new("hide", format!("Hide {}", mode.label()))
                 .icon("eye")
-                .disabled(bar.shown.len() <= 1)
+                .disabled(shown.len() <= 1)
                 .into(),
         ]);
-        let hidden = bar.hidden();
+        // Sprint is the project's: offered while this project's bar leaves
+        // it out.
+        let mut hidden = bar.hidden();
+        hidden.retain(|m| *m != AppMode::Sprint);
+        if !shown.contains(&AppMode::Sprint) && shown.len() < crate::modes::MAX_MODES {
+            hidden.push(AppMode::Sprint);
+        }
         if !hidden.is_empty() {
             items.push(MenuItem::Separator);
             for other in hidden {
@@ -563,16 +565,24 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let shown = self.bar_modes();
+        let ix = shown.iter().position(|m| *m == mode);
         let bar = &mut self.workspace.mode_bar;
         match action {
             "switch" => return self.set_mode(mode, window, cx),
             "new-user" => return self.open_browse_user_form(window, cx),
             "left" => {
-                bar.shift(mode, -1);
+                if let Some(ix) = ix.filter(|ix| *ix > 0) {
+                    bar.place_among(&shown, mode, ix - 1);
+                }
             }
             "right" => {
-                bar.shift(mode, 1);
+                if let Some(ix) = ix.filter(|ix| ix + 1 < shown.len()) {
+                    bar.place_among(&shown, mode, ix + 1);
+                }
             }
+            "hide" if mode == AppMode::Sprint => self.hide_sprint_mode(window, cx),
+            "show:sprint" => self.show_sprint_mode(window, cx),
             "hide" => {
                 if bar.hide(mode) && self.workspace.mode == mode {
                     self.mode_slide = None;
@@ -580,7 +590,7 @@ impl Shell {
                         // Hidden while on screen: it moves into a tab.
                         self.plugin_mode_as_tab(id, window, cx);
                     } else {
-                        let first = self.workspace.mode_bar.shown[0];
+                        let first = self.bar_modes()[0];
                         self.set_mode(first, window, cx);
                     }
                 }
@@ -607,10 +617,11 @@ impl Shell {
 
     /// A mode button dropped on another's place.
     pub(super) fn move_mode(&mut self, mode: AppMode, to: usize, cx: &mut Context<Self>) {
-        if self.workspace.mode_bar.index(mode) == Some(to) {
+        let shown = self.bar_modes();
+        if shown.iter().position(|m| *m == mode) == Some(to) {
             return;
         }
-        self.workspace.mode_bar.place(mode, to);
+        self.workspace.mode_bar.place_among(&shown, mode, to);
         self.mode_slide = None;
         self.persist(cx);
         self.invalidate_chrome(cx);
@@ -1960,7 +1971,9 @@ impl Shell {
     /// removes it, and appends what it did to `<file>.log`:
     /// `mode dev|browser`, `tab <url>`, `favorite`, `tint <name>`,
     /// `hold <position>` (holds the rail mid-swipe, as fingers would),
-    /// `release`, `compact on|off` and `shot <png>`, a picture of the window
+    /// `release`, `compact on|off`, `onboarded` (closes a fresh data
+    /// folder's onboarding), `tour` and `tour-next` (Help > Feature Tour and
+    /// its Next button) and `shot <png>`, a picture of the window
     /// drawn off screen (Chromium's pages are not in it).
     pub(super) fn start_modes_dev_hook(&mut self, window: &Window, cx: &mut Context<Self>) {
         let Some(file) = std::env::var_os("SOCODE_MODES_DEV").filter(|f| !f.is_empty()) else {
@@ -2033,6 +2046,17 @@ impl Shell {
             "mode" => {
                 let mode = AppMode::from_id(arg).ok_or("unknown mode")?;
                 self.set_mode(mode, window, cx);
+            }
+            "onboarded" => {
+                if self.onboarding.take().is_some() {
+                    self.workspace.preferences.onboarded = true;
+                    cx.notify();
+                }
+            }
+            "tour" => self.open_feature_tour(window, cx),
+            "tour-next" => {
+                let tour = self.feature_tour.as_ref().ok_or("no tour is open")?;
+                tour.view.update(cx, |tour, cx| tour.next(cx));
             }
             "tab" => {
                 self.browse_new_tab(Some(arg.to_string()), None, true, window, cx);

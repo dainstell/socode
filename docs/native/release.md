@@ -217,6 +217,13 @@ socode-whats-new body whats-new/0.2.0.md        # the Markdown body
 (`cargo run -p socode-core --bin socode-whats-new -- …` from
 `crates/socode-gpui`.)
 
+A release can also have a feature tour (`tour:` in the front matter and
+`whats-new/<version>.tour.js`; format in the README): a modal shown before
+the tab, whose pictures live on `updates.socode.dev/tour/<version>/`.
+`scripts/upload-tour-images.sh <version> <folder>` uploads them with the
+appcast token, and release CI checks that each picture `socode-whats-new
+tour-images` lists is served before it builds.
+
 In the appcast, each item's `<description>` holds the highlights as an HTML
 list in CDATA, which the update card shows; the release notes link is the
 GitHub release:

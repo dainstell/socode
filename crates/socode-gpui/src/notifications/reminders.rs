@@ -77,6 +77,10 @@ impl View {
     pub(crate) fn is_empty(&self) -> bool {
         self.reminders.is_empty() && self.error.is_none()
     }
+    /// How many cards show: one per reminder, and the error.
+    pub(crate) fn len(&self) -> usize {
+        self.reminders.len() + usize::from(self.error.is_some())
+    }
     fn snooze(
         &mut self,
         target: (i64, u64),

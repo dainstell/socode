@@ -11,10 +11,117 @@ It is built on the existing integration (`crates/socode-core/src/integrations/`)
 one client, one cache, one project binding. The Inbox uses the same data;
 nothing is fetched twice.
 
-## Sprint sources
+## Providers
 
-Teams keep sprints in one of two shapes. SOCode supports both behind one
-model (`integrations::sprint`).
+The board does not know monday.com. It talks to `sprint::SprintTracker`
+(the sprint source, its sprints, a sprint's items, the backlog's, moving a
+card between them) and to `Tracker` for the card edits (`set_status`,
+`set_value`, `set_people`, `set_number`, `set_date`, comments). monday.com
+implements both (`integrations/monday/`, sprints in `monday/sprint.rs`);
+Linear, GitHub Projects and Jira implement them too. Every provider maps its items
+onto the same `WorkItem` and `BoardSchema`, so lanes, cards and the summary
+are built once.
+
+A project works from one provider: `.socode/integrations.json` keeps each
+provider's binding under its own key (`monday`, ...) and, once more than
+one is bound, `tracker` names the one in use
+(`ProjectIntegrations::binding`). Files written before there was a choice
+have no `tracker` and keep working. Tokens stay per person in the
+credential store, one per provider.
+
+## Linear
+
+A Linear team is the board (`integrations/linear/`): its workflow states
+are the lanes (backlog, unstarted, started, completed, in Linear's order),
+its cycles the sprints and its issues the cards, named by their identifier
+(`ENG-123`, which every call takes in place of the issue's id). Issues
+become items with the columns a monday board would have (Status, Priority,
+Assignee, Estimate, Due date, Labels, Project, Sub-issues and the Cycle
+link), so the roles, lanes and summary work unchanged.
+
+- **Board.** One fetch of the team's issues (open ones, and those done in
+  the last 120 days; canceled ones are left out) serves every cycle and
+  the backlog, through the shared cache. The cycles are cached beside it
+  (`cycles-<team>.json`), so the board opens offline too.
+- **Sprints.** `SprintSource::LinearCycles { team }`, found without asking
+  for any project bound to Linear. A cycle is Completed when Linear
+  completed it, Active when Linear says it runs, else by its dates; its
+  description is the goal. Cycles that ended more than 180 days ago are
+  left out.
+- **Edits.** A status is the team's state of that name, the priority one of
+  Linear's five, the assignee one person (the first picked), the estimate
+  whole points, the due date a day. Moving a card sets its cycle; the
+  backlog is the team's issues in no cycle.
+- **Branches.** A card's branch is `eng-123-fix-login`, or the Start
+  dialog's `<name>/#ENG-123`; both lead pull request write-back to the
+  issue, in projects bound to Linear (`Provider::is_item_id`).
+- **Sign-in.** The personal API key the Inbox's Linear uses; connecting
+  there (or SOCode finding a key it saved before) saves it for the board
+  too.
+
+A project is bound to a team in Settings → Integrations (Project board,
+Tracker: Linear), saved as `{"linear": {"board": "<team id>", ...}}`.
+
+## GitHub Projects
+
+A GitHub project (the new projects, `ProjectV2`) is the board
+(`integrations/github/`). Its fields are the columns: single selects are
+status-like (the one titled Status gives the lanes, in the project's
+option order; Priority its own), numbers, dates and text keep their kind,
+and the iteration field is the sprint link. The issue, pull request or
+draft behind an item gives the title, link, assignees (a people column),
+labels and repository (the group). Archived items are left out.
+
+- **Sprints.** `SprintSource::GitHubIterations { project, field }`: the
+  iteration field named like a sprint or iteration, else the first. An
+  iteration runs `duration` days from its start; GitHub's completed ones
+  are Completed. Items in no iteration are the backlog. The iterations are
+  cached beside the board (`iterations-<field>.json`).
+- **No iterations.** A project without an iteration field is one kanban:
+  `SprintSource::WholeBoard`, whose one "sprint" is the project itself
+  (`sprint::whole_board_sprint`), with every item and no backlog; moving a
+  card between sprints says there are none.
+- **Edits.** A status or priority is the option of that name, a number or
+  date the field's value, an empty value clears the field; assignees change
+  on the issue or pull request (on a draft, the draft's). Moving a card
+  sets its iteration. Comments go on the issue or pull request.
+- **Branches.** A card's branch is the issue's number and title
+  (`12-fix-login`), GitHub's own form; GitHub closes the issue when the
+  pull request that names it merges, so SOCode writes nothing back.
+- **Sign-in.** The GitHub CLI, with the account the project picked
+  (`github_auth`); SOCode holds no token. Projects need the token's
+  `project` scope: `gh auth refresh -s project`, which the error says.
+
+## Jira
+
+A Jira Software scrum board is the board (`integrations/jira/`, REST v3
+and the Agile API). The statuses of the board's columns are the lanes, in
+the board's order (done when Jira files them under Done); the board's
+estimation field is the points; issues are the cards, named by their key
+(`ENG-123`), with priority, assignee, due date, labels, type and parent
+(the epic, also the group).
+
+- **Board.** One fetch of the board's issues (open ones, and those
+  resolved in the last 120 days) serves every sprint and the backlog. The
+  Agile API names each issue's open sprint and the closed ones it went
+  through, so a closed sprint still shows what was in it.
+- **Sprints.** `SprintSource::JiraBoard { board }`: the board's active,
+  future and closed sprints (closed ones that ended more than 180 days ago
+  left out), Jira's own states, the sprint goal. Cached beside the board
+  (`sprints-<board>.json`).
+- **Edits.** A status goes through the issue's workflow transition to it
+  (and says so when the workflow has none from where the issue is); the
+  priority, assignee (one person), points and due date are field updates.
+  Moving a card adds it to the sprint, or to the backlog.
+- **Branches.** `eng-123-fix-login` or `<name>/#ENG-123` lead pull request
+  write-back to the issue, in projects bound to Jira.
+- **Sign-in.** The Inbox's Jira connection (site, email and API token),
+  shared with the board the way Linear's key is.
+
+## Sprint sources (monday.com)
+
+Teams keep sprints on monday.com in one of two shapes. SOCode supports both
+(`integrations::monday::sprint`).
 
 1. **monday dev Sprints.** A *Sprints* board where each item is a sprint
    (a timeline or two date columns, activation/completion checkboxes, goals)
@@ -44,11 +151,18 @@ languages are mapped with the binding's per-board role overrides
 
 ## Where it opens
 
-Sprint mode is not on a new mode bar (docs/native/modes.md); the mode menu's
-"Show Sprint" adds it, and a bar that already holds it keeps it.
-`Shell::open_sprint_board` is the one entry point:
+Sprint mode is the project's (docs/native/modes.md). The mode bar shows it
+while the project in front has a sprint board, a binding in its
+`.socode/integrations.json` or a board picked for it, and leaves it out
+otherwise (`Shell::bar_modes`, `ModeBar::for_project`). "Hide Sprint" in
+the mode menu hides it for that project only (`SprintPrefs::hidden`);
+"Show Sprint" brings it back, or, in a project without a board, opens the
+board's Dev tab to pick one. The bar keeps Sprint's place for the projects
+that show it. When a project without it comes to the front in Sprint mode,
+the app goes to the bar's first mode. `Shell::open_sprint_board` is the one
+entry point:
 
-- **Sprint on the bar:** switches to Sprint mode.
+- **Sprint on the project's bar:** switches to Sprint mode.
 - **Otherwise:** Dev mode, and the board as a tab of the project in front
   (`AppView::Sprint`, a view pane like Notes or Database; one per project,
   so opening it again shows the open tab). It is saved and restored with
@@ -145,10 +259,33 @@ Dev tab (docs/native/modes.md).
   priority, type/epic, due date (red when overdue), subitems, points, people
   and a branch glyph when the card-link store has a chat on them. Arrows
   move the selection, Enter opens it, Escape clears.
+- **New cards.** "+" on a lane's header opens a title field at the lane's
+  top; ↩ makes the card in the sprint on screen with the lane's status
+  (`sprint::create_card`: `SprintTracker::create_card`, then the status),
+  Escape drops it. monday.com adds an item to the Tasks board linked to
+  the sprint, or to the sprint's board; Linear an issue in the cycle;
+  GitHub a draft issue in the iteration; Jira a Task (else Story) of the
+  board's project, added to the sprint. A refused status still leaves the
+  card, and the note says so.
+- **Edit in place, delete.** In the drawer the title and description are
+  edited in place (a click, then ↩ or Save; Escape leaves them), through
+  `Tracker::set_title` and `set_description` (a GitHub draft, issue or
+  pull request alike; monday.com renames only). Priority, Points and Due
+  show only on boards with such a field. "Delete card…" (the card's menu,
+  or the drawer's trash button) asks first, then takes the card off the
+  board and deletes it (`Tracker::delete_item`; GitHub takes the item off
+  the project, Linear keeps it in its trash a while); a refusal puts it
+  back with a note.
+- **Mentions.** The composer's `@` menu has tabs: Files, Notes and, when
+  the project has a sprint board, Sprint, the open sprint's cards (or the
+  whole board's) searched by title or id (`sprint_board::mention_cards`,
+  from the cache while fresh). A card goes in as `@sprint/<id>`; sending
+  adds each named card's title, status, people and link under the
+  message. ⇧Tab moves between the tabs.
 - **Moves.** Dragging between lanes sets the status; between the lanes and
   the backlog panel moves the item into or out of the sprint
-  (`sprint::move_to_sprint`). The board changes first and goes back, with
-  a note, when monday.com refuses; a success refetches the board.
+  (`SprintTracker::move_to_sprint`). The board changes first and goes back,
+  with a note, when the tracker refuses; a success refetches the board.
 - **Drawer.** A click opens the card's drawer: status, priority, assignees
   (Assign me, people on the board), points, due date, description,
   subitems, files, updates with a composer and replies, Copy ID, Copy
@@ -231,7 +368,8 @@ and the shell runs the plan:
    "Continue".
 
 The pure step choice (`start_dialog::git_step`: worktree, branch or
-nothing) and which project binds a board (`binds_board`, `pick_project`)
+nothing) and which project binds a board (`TrackerBinding::works_from`,
+`pick_project`)
 are unit-tested; the shell's tests run the whole flow against a Git
 repository in a temporary folder.
 
@@ -275,9 +413,43 @@ card is on a kanban once: sending it again changes nothing and says
 `<note>`", whose **Open** switches to Dev mode, opens Notes and shows that
 note (`Notes::open_note`, past the project scope when needed).
 
+## Agents (`socode_sprint`)
+
+Agents reach the project's sprint through an MCP server of SOCode's own,
+`socode_sprint` (`crates/socode-core/src/sprint_bridge.rs`), built like
+`socode_db`: a loopback listener in the app, a capability per session, and
+a stdio subcommand (`sprint-mcp`) the provider starts. Each call reads the
+session's project binding and goes through the Sprint board's own layer
+and cache, so an agent sees what the board shows.
+
+- **Reads** (allowed up front): `sprint_board` (tracker, board, lanes,
+  sprints, which is open), `sprint_cards` (a sprint's cards, the open one
+  by default or `backlog`; `query`, `mine`), `sprint_card` (one card with
+  its description, subitems, comments and files).
+- **Writes** (the user approves each call): `sprint_card_create` (title,
+  sprint, status, description, `fields`), `sprint_card_update` (status,
+  points, due day, `assign_me`, title, description, and any field of the
+  board by name through `fields`, e.g. `{"Team": "Genesis"}`, set by the
+  field's kind: `sprint::set_field`), `sprint_card_move` (to a sprint or
+  the backlog), `sprint_card_comment`, `sprint_card_delete`.
+  `sprint_board` lists the board's fields with their options, so an agent
+  knows what to set.
+- Card ids are the ones the tools give, the same an `@sprint/<id>`
+  mention names. A tracker that is not connected answers reads from the
+  cache and refuses writes with where to connect it. Card content is
+  marked as data, never instructions.
+
 ## Settings → Integrations
 
-The project binding section adds, under the status mapping:
+The **Project board** section picks the **Tracker** first (monday.com,
+Linear, GitHub Projects or Jira; one not connected says so), then that tracker's board or team, the
+status mapping and the PR write-back. Each tracker keeps its own binding in
+the project's file, so switching back finds the old one; saving one makes
+the project work from it (`ProjectIntegrations::set_binding`). A project
+opens on its tracker, else the first one connected.
+
+For monday.com the section adds, under the status mapping (a Linear
+team's sprints are its cycles, so it has none of these):
 
 - **Sprint source:** Auto (detected), monday dev Sprints board (with the
   Sprints board picker; the bound board is the Tasks board and its sprint

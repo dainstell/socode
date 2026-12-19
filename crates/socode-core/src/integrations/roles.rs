@@ -2,7 +2,7 @@
 //! the priority, the story points, the sprint link, ... Found by column type
 //! and English title (case and accents ignored); titles in other languages
 //! are mapped with the project binding's per-board overrides
-//! ([`super::MondayBinding::roles`]).
+//! ([`super::TrackerBinding::roles`]).
 use super::{BoardSchema, Column};
 use serde::{Deserialize, Serialize};
 

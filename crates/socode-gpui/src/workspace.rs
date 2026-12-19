@@ -799,8 +799,9 @@ impl Workspace {
     pub fn normalize_modes(&mut self) {
         self.mode_bar.normalize();
         // A plugin mode the bar does not show is never the mode on screen
-        // (it opens as a tab).
-        if !self.mode_bar.shown.contains(&self.mode) {
+        // (it opens as a tab). Sprint is on a project's bar without being
+        // in `shown`; the shell leaves it where the project has no board.
+        if !self.mode_bar.shown.contains(&self.mode) && self.mode != crate::modes::AppMode::Sprint {
             self.mode = self.mode_bar.shown[0];
         }
         let panes = &self.browser_panes;

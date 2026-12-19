@@ -16,6 +16,8 @@ pub(super) struct Activities {
     pub(super) claude_tasks: Vec<BackgroundTask>,
     /// What the UI was last told the yielded turn is waiting on.
     pub(super) published: Vec<BackgroundTask>,
+    /// Each Workflow call's transcript folder, by its tool call id.
+    pub(super) workflow_dirs: HashMap<String, std::path::PathBuf>,
 }
 /// The Agent call whose subagent ran tool call `id` as one of its steps.
 fn owning_agent(tools: &HashMap<String, ToolCall>, id: &str) -> Option<String> {
@@ -606,6 +608,9 @@ impl Protocol {
                     agent: is_agent_task(value["task_type"].as_str()),
                     command,
                     started_at: crate::time::now_ms(),
+                    workflow: tool_use_id
+                        .as_deref()
+                        .and_then(|id| self.activities.workflow_dirs.get(id).cloned()),
                     tool_use_id,
                     parent,
                 });
@@ -627,6 +632,16 @@ impl Protocol {
             "task_notification" => tasks.retain(|task| task.id != id),
             _ => {}
         }
+    }
+    /// A Workflow call's receipt arrived: its task, whenever it starts or
+    /// already has, shows the run's agents.
+    pub(super) fn link_workflow(&mut self, tool_use_id: &str, dir: std::path::PathBuf) {
+        for task in &mut self.activities.claude_tasks {
+            if task.tool_use_id.as_deref() == Some(tool_use_id) {
+                task.workflow = Some(dir.clone());
+            }
+        }
+        (self.activities.workflow_dirs).insert(tool_use_id.into(), dir);
     }
     /// Claude's full list of running tasks replaces the tracked one.
     pub(super) fn claude_background_list(&mut self, value: &Value) {
@@ -658,6 +673,9 @@ impl Protocol {
                     agent: is_agent_task(row["task_type"].as_str()),
                     command: None,
                     started_at: crate::time::now_ms(),
+                    workflow: tool_use_id
+                        .as_deref()
+                        .and_then(|id| self.activities.workflow_dirs.get(id).cloned()),
                     tool_use_id,
                     parent,
                 });
@@ -1083,5 +1101,28 @@ mod tests {
         assert_eq!(tasks[0].parent, None, "the main agent started the subagent");
         assert_eq!(tasks[1].tool_use_id.as_deref(), Some("sleep-call"));
         assert_eq!(tasks[1].parent.as_deref(), Some("agent-call"));
+    }
+    #[test]
+    fn a_workflow_task_learns_its_transcript_folder_from_the_receipt() {
+        let mut p = protocol(Kind::Claude);
+        p.frame(json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"wf-call","name":"Workflow","input":{"script":"..."}}]}}), &mut Vec::new()).unwrap();
+        p.frame(json!({"type":"system","subtype":"task_started","task_id":"wf","tool_use_id":"wf-call","description":"Analyse","task_type":"local_workflow"}), &mut Vec::new()).unwrap();
+        p.frame(json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"wf-call","content":"Workflow launched in background. Task ID: wf\nTranscript dir: /runs/wf_1\nScript file: /s.js"}]}}), &mut Vec::new()).unwrap();
+        let task = &p.activities.claude_tasks[0];
+        assert!(!task.agent);
+        assert_eq!(
+            task.workflow.as_deref(),
+            Some(std::path::Path::new("/runs/wf_1"))
+        );
+
+        // The receipt may also come before the task starts.
+        p.frame(json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"wf2-call","name":"Workflow","input":{}}]}}), &mut Vec::new()).unwrap();
+        p.frame(json!({"type":"user","tool_use_result":{"transcriptDir":"/runs/wf_2"},"message":{"content":[{"type":"tool_result","tool_use_id":"wf2-call","content":"Workflow launched"}]}}), &mut Vec::new()).unwrap();
+        p.frame(json!({"type":"system","subtype":"task_started","task_id":"wf2","tool_use_id":"wf2-call","description":"Merge","task_type":"local_workflow"}), &mut Vec::new()).unwrap();
+        let task = &p.activities.claude_tasks[1];
+        assert_eq!(
+            task.workflow.as_deref(),
+            Some(std::path::Path::new("/runs/wf_2"))
+        );
     }
 }

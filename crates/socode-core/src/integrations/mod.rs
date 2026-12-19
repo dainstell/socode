@@ -1,13 +1,20 @@
-//! Work trackers (monday.com now; Jira and ClickUp later) behind one model:
-//! accounts, boards, items and four statuses SOCode cares about. The UI and
-//! agents talk to [`Tracker`]; each provider maps its own shapes onto it.
+//! Work trackers (monday.com, Linear, GitHub Projects and Jira) behind one
+//! model: accounts, boards, items and four statuses SOCode cares
+//! about. The UI and agents talk to [`Tracker`], and the Sprint board to
+//! [`sprint::SprintTracker`]; each provider maps its own shapes onto them.
+//! A project works from one provider's board ([`ProjectIntegrations`]).
 //!
-//! Sign-in is a personal API token kept in the OS credential store. There is
-//! no OAuth sign-in: monday's flow needs a client secret at the token
-//! endpoint, which a desktop app cannot keep without a broker.
+//! Sign-in is a personal API token kept in the OS credential store (Jira's
+//! site, email and token together), except GitHub, which signs in through
+//! the GitHub CLI. There is no OAuth sign-in: monday's flow needs a client
+//! secret at the token endpoint, which a desktop app cannot keep without a
+//! broker.
 pub mod branch;
 pub mod cache;
 pub mod config;
+pub mod github;
+pub mod jira;
+pub mod linear;
 pub mod monday;
 pub mod roles;
 pub mod sprint;
@@ -19,27 +26,47 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 pub use cache::Cache;
-pub use config::{MondayBinding, ProjectIntegrations};
+pub use config::{ProjectIntegrations, TrackerBinding};
 pub use roles::{BoardRoles, Role};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Provider {
+    /// The first one SOCode supported, so the one a setting without a
+    /// provider meant.
+    #[default]
     Monday,
+    Linear,
+    /// GitHub Projects, through the GitHub CLI.
+    #[serde(rename = "github")]
+    GitHub,
+    /// Jira Cloud's scrum boards.
+    Jira,
 }
 
 impl Provider {
-    pub const ALL: [Provider; 1] = [Provider::Monday];
+    pub const ALL: [Provider; 4] = [
+        Provider::Monday,
+        Provider::Linear,
+        Provider::GitHub,
+        Provider::Jira,
+    ];
 
     pub fn id(self) -> &'static str {
         match self {
             Provider::Monday => "monday",
+            Provider::Linear => "linear",
+            Provider::GitHub => "github",
+            Provider::Jira => "jira",
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
             Provider::Monday => "monday.com",
+            Provider::Linear => "Linear",
+            Provider::GitHub => "GitHub Projects",
+            Provider::Jira => "Jira",
         }
     }
 
@@ -47,6 +74,54 @@ impl Provider {
     pub fn token_help_url(self) -> &'static str {
         match self {
             Provider::Monday => "https://developer.monday.com/api-reference/docs/authentication",
+            Provider::Linear => "https://linear.app/settings/account/security",
+            Provider::GitHub => "https://cli.github.com/manual/gh_auth_refresh",
+            Provider::Jira => "https://id.atlassian.com/manage-profile/security/api-tokens",
+        }
+    }
+
+    /// What a branch for one of its items starts with
+    /// ([`WorkItem::branch_name`]); none where the item's own id says it
+    /// (`ENG-123`).
+    pub fn branch_prefix(self) -> Option<&'static str> {
+        match self {
+            Provider::Monday => Some("mon"),
+            Provider::Linear | Provider::GitHub | Provider::Jira => None,
+        }
+    }
+
+    /// Whether an item has one assignee at most (Linear, Jira).
+    pub fn single_assignee(self) -> bool {
+        matches!(self, Provider::Linear | Provider::Jira)
+    }
+
+    /// Whether it signs in with a token SOCode keeps (GitHub signs in
+    /// through the GitHub CLI).
+    pub fn uses_token(self) -> bool {
+        !matches!(self, Provider::GitHub)
+    }
+
+    /// Whether `id` can be one of its items' ids: monday's are numbers,
+    /// Linear's identifiers (`ENG-123`).
+    pub fn is_item_id(self, id: &str) -> bool {
+        match self {
+            Provider::Monday => !id.is_empty() && id.chars().all(|c| c.is_ascii_digit()),
+            Provider::Linear | Provider::Jira => is_identifier(id),
+            // A merged pull request closes its issue on GitHub itself.
+            Provider::GitHub => false,
+        }
+    }
+
+    /// A board's address, from the account's `slug` (see [`Account::slug`]).
+    pub fn board_url(self, slug: &str, board: &str) -> Option<String> {
+        if slug.is_empty() {
+            return None;
+        }
+        match self {
+            Provider::Monday => Some(format!("https://{slug}.monday.com/boards/{board}")),
+            // A team's address takes its key, not its id: boards carry it
+            // (`BoardSchema::url`).
+            Provider::Linear | Provider::GitHub | Provider::Jira => None,
         }
     }
 
@@ -57,7 +132,7 @@ impl Provider {
 }
 
 /// The statuses SOCode moves an item through. Each board maps them onto
-/// its own labels ([`MondayBinding::status_map`]).
+/// its own labels ([`TrackerBinding::status_map`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum StatusKey {
@@ -375,15 +450,33 @@ impl WorkItem {
             }
         }
         let slug = slug.trim_matches('-');
-        let prefix = match self.provider {
-            Provider::Monday => "mon",
+        let id = match (self.provider, self.provider.branch_prefix()) {
+            // GitHub's own form: the issue's number, `12-fix-login`.
+            (Provider::GitHub, _) => match self.issue_number() {
+                Some(number) => number.to_string(),
+                None => "draft".into(),
+            },
+            (_, Some(prefix)) => format!("{prefix}-{}", self.id),
+            (_, None) => self.id.to_ascii_lowercase(),
         };
         if slug.is_empty() {
-            format!("{prefix}-{}", self.id)
+            id
         } else {
-            format!("{prefix}-{}-{slug}", self.id)
+            format!("{id}-{slug}")
         }
     }
+}
+
+/// A team-keyed identifier: `ENG-123` (a key of letters and digits that
+/// starts with a letter, a dash, a number).
+pub fn is_identifier(id: &str) -> bool {
+    let Some((key, number)) = id.split_once('-') else {
+        return false;
+    };
+    key.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        && key.chars().all(|c| c.is_ascii_alphanumeric())
+        && !number.is_empty()
+        && number.chars().all(|c| c.is_ascii_digit())
 }
 
 /// The ASCII letter a dotted, cedilla or breve letter stands for.
@@ -564,7 +657,33 @@ impl fmt::Display for TrackerError {
 
 impl std::error::Error for TrackerError {}
 
-/// What every provider offers.
+/// Sends one GraphQL request with a token: `(http status, json body)`.
+/// Tests answer with a script instead of the network.
+pub trait Transport: Send + Sync {
+    fn post(
+        &self,
+        token: &str,
+        body: &serde_json::Value,
+    ) -> Result<(u16, serde_json::Value), String>;
+}
+
+/// A transport that never reaches the network: reads fall back to the
+/// cache, writes fail.
+pub(crate) struct Offline;
+
+impl Transport for Offline {
+    fn post(&self, _: &str, _: &serde_json::Value) -> Result<(u16, serde_json::Value), String> {
+        Err("offline".into())
+    }
+}
+
+/// What a provider cannot do, as an error.
+pub fn unsupported(provider: Provider, what: &str) -> TrackerError {
+    TrackerError::Api(format!("{} cannot {what}.", provider.label()))
+}
+
+/// What every provider offers. The writes past [`Tracker::set_status`]
+/// have defaults that refuse, so a provider adds them as it learns them.
 pub trait Tracker: Send + Sync {
     fn provider(&self) -> Provider;
     fn me(&self) -> Result<Account, TrackerError>;
@@ -580,6 +699,101 @@ pub trait Tracker: Send + Sync {
         column: &str,
         label: &str,
     ) -> Result<(), TrackerError>;
+
+    /// A board's columns and groups; the provider's cheaper call when it
+    /// has one.
+    fn schema(&self, board: &str) -> Result<BoardSchema, TrackerError> {
+        self.board(board).map(|snapshot| snapshot.schema)
+    }
+
+    /// A board's saved views; none where the provider has no such thing.
+    fn views(&self, _board: &str) -> Result<Vec<views::BoardView>, TrackerError> {
+        Ok(Vec::new())
+    }
+
+    /// An item with its newest `updates` comments (and their replies).
+    fn item_detail(&self, id: &str, _updates: usize) -> Result<ItemDetail, TrackerError> {
+        self.item(id)
+    }
+
+    /// An item's newest `limit` comments with their replies.
+    fn updates(&self, item: &str, limit: usize) -> Result<Vec<Comment>, TrackerError> {
+        self.item_detail(item, limit).map(|detail| detail.comments)
+    }
+
+    /// Posts a comment on `item`, or a reply to the comment `parent`;
+    /// answers its id (empty when the provider did not say).
+    fn post_update(
+        &self,
+        item: &str,
+        body: &str,
+        parent: Option<&str>,
+    ) -> Result<String, TrackerError> {
+        match parent {
+            None => self.comment(item, body).map(|()| String::new()),
+            Some(_) => Err(unsupported(self.provider(), "reply to comments")),
+        }
+    }
+
+    /// Sets a column from its plain text (a dropdown's label, ...); empty
+    /// clears it.
+    fn set_value(
+        &self,
+        _board: &str,
+        _item: &str,
+        _column: &str,
+        _value: &str,
+    ) -> Result<(), TrackerError> {
+        Err(unsupported(self.provider(), "change this field"))
+    }
+
+    /// Replaces the people in a people column; empty clears it.
+    fn set_people(
+        &self,
+        _board: &str,
+        _item: &str,
+        _column: &str,
+        _users: &[String],
+    ) -> Result<(), TrackerError> {
+        Err(unsupported(self.provider(), "change assignees"))
+    }
+
+    /// Sets a number (story points); `None` clears it.
+    fn set_number(
+        &self,
+        _board: &str,
+        _item: &str,
+        _column: &str,
+        _value: Option<f64>,
+    ) -> Result<(), TrackerError> {
+        Err(unsupported(self.provider(), "change this number"))
+    }
+
+    /// Sets a date; `None` clears it.
+    fn set_date(
+        &self,
+        _board: &str,
+        _item: &str,
+        _column: &str,
+        _value: Option<chrono::NaiveDate>,
+    ) -> Result<(), TrackerError> {
+        Err(unsupported(self.provider(), "change dates"))
+    }
+
+    /// Renames an item.
+    fn set_title(&self, _board: &str, _item: &str, _title: &str) -> Result<(), TrackerError> {
+        Err(unsupported(self.provider(), "rename cards"))
+    }
+
+    /// Replaces an item's description (plain text or Markdown).
+    fn set_description(&self, _board: &str, _item: &str, _text: &str) -> Result<(), TrackerError> {
+        Err(unsupported(self.provider(), "change descriptions"))
+    }
+
+    /// Deletes an item (GitHub: takes it off the project; a draft goes).
+    fn delete_item(&self, _board: &str, _item: &str) -> Result<(), TrackerError> {
+        Err(unsupported(self.provider(), "delete cards"))
+    }
 }
 
 /// The saved token. `Err` means the credential store could not be read.
@@ -599,12 +813,46 @@ pub fn forget_token(provider: Provider) {
 
 /// A client for `provider` signed in with its saved token.
 pub fn connect(provider: Provider) -> Result<Box<dyn Tracker>, TrackerError> {
+    connect_sprints(provider).map(|client| client as Box<dyn Tracker>)
+}
+
+/// [`connect`] for the Sprint board.
+pub fn connect_sprints(provider: Provider) -> Result<Box<dyn sprint::SprintTracker>, TrackerError> {
+    connect_sprints_in(provider, None)
+}
+
+/// [`connect_sprints`] for `project`, whose own GitHub account signs in
+/// to GitHub Projects (the CLI's active one without a project).
+pub fn connect_sprints_in(
+    provider: Provider,
+    project: Option<&std::path::Path>,
+) -> Result<Box<dyn sprint::SprintTracker>, TrackerError> {
+    if !provider.uses_token() {
+        return Ok(match provider {
+            Provider::GitHub => Box::new(github::GitHubProjects::new(project)),
+            _ => unreachable!("every other provider uses a token"),
+        });
+    }
     let token = token(provider)
         .map_err(TrackerError::Api)?
         .ok_or(TrackerError::NotConnected)?;
     Ok(match provider {
         Provider::Monday => Box::new(monday::Monday::new(token)),
+        Provider::Linear => Box::new(linear::Linear::new(token)),
+        Provider::GitHub => Box::new(github::GitHubProjects::new(project)),
+        Provider::Jira => Box::new(jira::Jira::from_token(&token)?),
     })
+}
+
+/// A client for `provider` that never goes online: reads answer from the
+/// cache, writes fail.
+pub fn offline(provider: Provider) -> Box<dyn sprint::SprintTracker> {
+    match provider {
+        Provider::Monday => Box::new(monday::Monday::offline()),
+        Provider::Linear => Box::new(linear::Linear::offline()),
+        Provider::GitHub => Box::new(github::GitHubProjects::offline()),
+        Provider::Jira => Box::new(jira::Jira::offline()),
+    }
 }
 
 #[cfg(test)]

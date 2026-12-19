@@ -48,14 +48,49 @@ struct Choice {
     group: String,
     /// A provider command rather than a skill.
     command: bool,
+    /// A sprint card of this tracker.
+    card: Option<socode_core::integrations::Provider>,
 }
-/// The slash menu's two lists: what SOCode and the provider can do, and the
-/// skills installed for this project.
+/// The menus' lists: the slash menu's (what SOCode and the provider can
+/// do, the skills installed for this project) and the `@` menu's (project
+/// files, notes, and the cards of the project's sprint when it has one).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum SlashTab {
+enum MenuTab {
     #[default]
     Commands,
     Skills,
+    Files,
+    Notes,
+    Sprint,
+}
+impl MenuTab {
+    fn label(self) -> &'static str {
+        match self {
+            MenuTab::Commands => "Commands",
+            MenuTab::Skills => "Skills",
+            MenuTab::Files => "Files",
+            MenuTab::Notes => "Notes",
+            MenuTab::Sprint => "Sprint",
+        }
+    }
+    fn id(self) -> &'static str {
+        match self {
+            MenuTab::Commands => "completion-tab-commands",
+            MenuTab::Skills => "completion-tab-skills",
+            MenuTab::Files => "completion-tab-files",
+            MenuTab::Notes => "completion-tab-notes",
+            MenuTab::Sprint => "completion-tab-sprint",
+        }
+    }
+    /// What an empty list says.
+    fn empty(self) -> &'static str {
+        match self {
+            MenuTab::Skills => "No skills are installed for this project",
+            MenuTab::Notes => "No matching notes",
+            MenuTab::Sprint => "No matching cards in the sprint",
+            MenuTab::Commands | MenuTab::Files => "No matches",
+        }
+    }
 }
 impl Choice {
     fn icon(&self) -> (&'static str, gpui::Hsla) {
@@ -70,7 +105,9 @@ impl Choice {
             Some("visualize") => return ("command-visualize", accent_color()),
             _ => {
                 return (
-                    if self.insertion.starts_with("@note/") {
+                    if let Some(provider) = self.card {
+                        crate::sprint_board::provider_icon(provider)
+                    } else if self.insertion.starts_with("@note/") {
                         "note"
                     } else if self.command {
                         "terminal"
@@ -129,10 +166,16 @@ pub(crate) struct Completion {
     choices: Vec<Choice>,
     /// Which slash list shows, and whether the user chose it; otherwise
     /// typing follows the best match.
-    tab: SlashTab,
+    tab: MenuTab,
     tab_pinned: bool,
-    /// Matches in each slash tab, while the slash menu is open.
-    tab_counts: Option<[usize; 2]>,
+    /// The open menu's tabs and their matches.
+    tab_counts: Option<Vec<(MenuTab, usize)>>,
+    /// The cards of the project's sprint and their tracker, when the
+    /// project has a sprint board.
+    sprint_cards: Option<(
+        socode_core::integrations::Provider,
+        Vec<socode_core::integrations::sprint::Card>,
+    )>,
     /// The bare `/` menu lists sections under headers; a query ranks flat.
     grouped: bool,
     active: usize,
@@ -221,9 +264,10 @@ impl Completion {
             files: Vec::new(),
             short_mentions: Default::default(),
             choices: Vec::new(),
-            tab: SlashTab::Commands,
+            tab: MenuTab::Commands,
             tab_pinned: false,
             tab_counts: None,
+            sprint_cards: None,
             grouped: false,
             active: 0,
             scroll: gpui::ScrollHandle::new(),
@@ -281,6 +325,7 @@ impl Completion {
         self.files.clear();
         self.short_mentions.clear();
         self.notes.clear();
+        self.sprint_cards = None;
         self.known = [
             "/plan",
             "/operator",
@@ -552,6 +597,7 @@ impl Completion {
     }
     pub(crate) fn prepare_prompt(&self, text: &str) -> String {
         let text = self.expand_mentions(text);
+        let text = self.with_sprint_cards(&text);
         let text = socode_core::provider::native_prompt(self.provider, &text);
         let text = self
             .store
@@ -598,6 +644,45 @@ impl Completion {
             )
         }
     }
+    /// `text` with what its `@sprint/<id>` mentions are: each card's title,
+    /// tracker, status, people and link, once, under the message.
+    fn with_sprint_cards(&self, text: &str) -> String {
+        let Some((provider, cards)) = &self.sprint_cards else {
+            return text.to_owned();
+        };
+        let mentioned: Vec<_> = cards
+            .iter()
+            .filter(|card| {
+                let token = format!("@sprint/{}", card.id);
+                text.match_indices(&token).any(|(start, _)| {
+                    let end = start + token.len();
+                    text[end..]
+                        .chars()
+                        .next()
+                        .is_none_or(|c| c.is_whitespace() || ")]}.!?;,".contains(c))
+                })
+            })
+            .collect();
+        if mentioned.is_empty() {
+            return text.to_owned();
+        }
+        let mut out = format!("{text}\n\nSprint cards mentioned ({}):", provider.label());
+        for card in mentioned {
+            out.push_str(&format!("\n- @sprint/{}: {}", card.id, card.title));
+            let mut facts = Vec::new();
+            facts.extend(card.status.as_ref().map(|s| format!("status {}", s.label)));
+            if !card.people.is_empty() {
+                facts.push(format!("assigned to {}", card.people.join(", ")));
+            }
+            if !facts.is_empty() {
+                out.push_str(&format!(" ({})", facts.join("; ")));
+            }
+            if !card.url.is_empty() {
+                out.push_str(&format!(" {}", card.url));
+            }
+        }
+        out
+    }
     /// The bare file name when no other project file shares it.
     fn mention_label(&self, file: &ProjectFile) -> String {
         let full = composer::mention_text(&file.relative);
@@ -623,7 +708,7 @@ impl Completion {
         text
     }
     pub(crate) fn dismiss(&mut self, cx: &mut Context<Self>) {
-        self.tab = SlashTab::Commands;
+        self.tab = MenuTab::Commands;
         self.tab_pinned = false;
         self.dismissed = self.token.take();
         cx.notify();
@@ -735,6 +820,9 @@ impl Completion {
         let generation = self.generation;
         let disabled = self.disabled_paths.clone();
         let store = self.store.clone();
+        let data_dir = (store.as_ref())
+            .and_then(|s| crate::runtime::locked(s).ok())
+            .and_then(|s| s.data_dir().map(std::path::Path::to_path_buf));
         let work = cx.background_executor().spawn(async move {
             let notes = store
                 .and_then(|s| {
@@ -748,11 +836,14 @@ impl Completion {
             let files =
                 socode_core::files::list_project_files_sync_cancellable(&cwd, Some(&cancel));
             let command_files = socode_core::provider::claude_command_files(&cwd);
+            let sprint_cards = data_dir.and_then(|dir| {
+                crate::sprint_board::mention_cards(&dir, std::path::Path::new(&cwd))
+            });
             let mcp = socode_core::mcp::mcp_discover(cwd).unwrap_or_default();
-            (skills, files, notes, mcp, command_files)
+            (skills, files, notes, mcp, command_files, sprint_cards)
         });
         cx.spawn(async move |this, cx| {
-            let (skills, files, notes, mcp, command_files) = work.await;
+            let (skills, files, notes, mcp, command_files, sprint_cards) = work.await;
             let _ = this.update(cx, |this, cx| {
                 if generation != this.generation {
                     return;
@@ -764,6 +855,7 @@ impl Completion {
                 this.native_commands = this.merged_commands();
                 this.mcp = mcp;
                 this.notes = notes;
+                this.sprint_cards = sprint_cards;
                 match files {
                     Ok(files) => this.files = files,
                     Err(error) => this.error = Some(error),
@@ -796,6 +888,11 @@ impl Completion {
                 )
                 .chain(this.short_mentions.keys().cloned())
                 .chain(this.notes.iter().map(|n| format!("@note/{}", n.slug)))
+                .chain(
+                    (this.sprint_cards.iter())
+                        .flat_map(|(_, cards)| cards)
+                        .map(|c| format!("@sprint/{}", c.id)),
+                )
                 .collect();
                 this.highlight(cx);
                 this.rank();
@@ -903,6 +1000,7 @@ impl Completion {
                     server: Some(server),
                     group: String::new(),
                     command: false,
+                    card: None,
                 }
             })
             .collect()
@@ -913,73 +1011,138 @@ impl Completion {
         self.grouped = false;
         let Some(token) = &self.token else {
             // A new slash menu opens on Commands again.
-            self.tab = SlashTab::Commands;
+            self.tab = MenuTab::Commands;
             self.tab_pinned = false;
             return;
         };
         if let Some(query) = self.mcp_query() {
             self.choices = self.mcp_choices(&query);
         } else if token.trigger == Trigger::Mention {
-            self.choices = composer::rank_files(&self.files, &token.query, 60)
-                .into_iter()
-                .map(|file| Choice {
-                    label: file.name.clone(),
-                    detail: file.relative.clone(),
-                    insertion: self.mention_label(file),
-                    builtin: None,
-                    mode: None,
-                    file: true,
-                    server: None,
-                    sign_in: false,
-                    group: String::new(),
-                    command: false,
-                })
-                .collect();
-            let query = token
-                .query
-                .strip_prefix("note/")
-                .unwrap_or(&token.query)
-                .trim_end_matches('/');
-            let mut notes: Vec<_> = self
-                .notes
-                .iter()
-                .filter_map(|note| {
-                    let title = composer::score(query, &note.title).map(|score| score + 400);
-                    let slug = composer::score(query, &note.slug);
-                    let tag = note
-                        .tags
-                        .iter()
-                        .filter_map(|tag| composer::score(query.trim_start_matches('#'), tag))
-                        .max()
-                        .map(|score| score + 200);
-                    title.or(slug).or(tag).map(|score| (score, note))
-                })
-                .collect();
-            notes.sort_by(|(a_score, a), (b_score, b)| {
-                b_score.cmp(a_score).then(b.updated_at.cmp(&a.updated_at))
-            });
-            if token.query.starts_with("note/") {
-                self.choices.clear();
-            }
-            self.choices
-                .extend(notes.into_iter().take(8).map(|(_, note)| Choice {
-                    label: note.title.clone(),
-                    detail: format!("note/{}", note.slug),
-                    insertion: format!("@note/{}", note.slug),
-                    builtin: None,
-                    mode: None,
-                    file: false,
-                    server: None,
-                    sign_in: false,
-                    group: String::new(),
-                    command: false,
-                }));
+            let query = token.query.clone();
+            self.rank_mention(&query);
         } else {
             let query = token.query.clone();
             self.rank_slash(&query);
         }
         self.active = self.active.min(self.choices.len().saturating_sub(1));
         self.scroll.scroll_to_item(self.row_index(self.active));
+    }
+    /// The `@` menu: project files, notes and, when the project has a sprint
+    /// board, its sprint's cards, each in its own tab. `note/` and `sprint/`
+    /// pick theirs; otherwise the files show unless the user chose a tab.
+    fn rank_mention(&mut self, query: &str) {
+        let files: Vec<Choice> = composer::rank_files(&self.files, query, 60)
+            .into_iter()
+            .map(|file| Choice {
+                label: file.name.clone(),
+                detail: file.relative.clone(),
+                insertion: self.mention_label(file),
+                builtin: None,
+                mode: None,
+                file: true,
+                server: None,
+                sign_in: false,
+                group: String::new(),
+                command: false,
+                card: None,
+            })
+            .collect();
+        let note_query = query
+            .strip_prefix("note/")
+            .unwrap_or(query)
+            .trim_end_matches('/');
+        let mut notes: Vec<_> = self
+            .notes
+            .iter()
+            .filter_map(|note| {
+                let title = composer::score(note_query, &note.title).map(|score| score + 400);
+                let slug = composer::score(note_query, &note.slug);
+                let tag = note
+                    .tags
+                    .iter()
+                    .filter_map(|tag| composer::score(note_query.trim_start_matches('#'), tag))
+                    .max()
+                    .map(|score| score + 200);
+                title.or(slug).or(tag).map(|score| (score, note))
+            })
+            .collect();
+        notes.sort_by(|(a_score, a), (b_score, b)| {
+            b_score.cmp(a_score).then(b.updated_at.cmp(&a.updated_at))
+        });
+        let notes: Vec<Choice> = notes
+            .into_iter()
+            .take(40)
+            .map(|(_, note)| Choice {
+                label: note.title.clone(),
+                detail: format!("note/{}", note.slug),
+                insertion: format!("@note/{}", note.slug),
+                builtin: None,
+                mode: None,
+                file: false,
+                server: None,
+                sign_in: false,
+                group: String::new(),
+                command: false,
+                card: None,
+            })
+            .collect();
+        let cards: Option<Vec<Choice>> = self.sprint_cards.as_ref().map(|(provider, cards)| {
+            let card_query = query.strip_prefix("sprint/").unwrap_or(query);
+            let mut ranked: Vec<_> = cards
+                .iter()
+                .filter_map(|card| {
+                    let title = composer::score(card_query, &card.title).map(|s| s + 200);
+                    let id = composer::score(card_query, &card.id);
+                    title.or(id).map(|score| (score, card))
+                })
+                .collect();
+            ranked.sort_by(|(a, _), (b, _)| b.cmp(a));
+            ranked
+                .into_iter()
+                .take(60)
+                .map(|(_, card)| {
+                    let mut detail = vec![card.id.clone()];
+                    detail.extend(card.status.as_ref().map(|s| s.label.clone()));
+                    if !card.people.is_empty() {
+                        detail.push(card.people.join(", "));
+                    }
+                    Choice {
+                        label: card.title.clone(),
+                        detail: detail.join(" · "),
+                        insertion: format!("@sprint/{}", card.id),
+                        builtin: None,
+                        mode: None,
+                        file: false,
+                        server: None,
+                        sign_in: false,
+                        group: String::new(),
+                        command: false,
+                        card: Some(*provider),
+                    }
+                })
+                .collect()
+        });
+        let mut counts = vec![(MenuTab::Files, files.len()), (MenuTab::Notes, notes.len())];
+        if let Some(cards) = &cards {
+            counts.push((MenuTab::Sprint, cards.len()));
+        }
+        let shown = |tab: MenuTab| counts.iter().any(|(t, _)| *t == tab);
+        if query.starts_with("note/") {
+            self.tab = MenuTab::Notes;
+        } else if query.starts_with("sprint/") && shown(MenuTab::Sprint) {
+            self.tab = MenuTab::Sprint;
+        } else if !self.tab_pinned || !shown(self.tab) {
+            // An empty list gives way to the first with matches.
+            self.tab = (counts.iter())
+                .find(|(_, n)| *n > 0)
+                .map_or(MenuTab::Files, |(t, _)| *t);
+        }
+        self.tab_counts = Some(counts);
+        self.choices = match self.tab {
+            MenuTab::Notes => notes,
+            MenuTab::Sprint => cards.unwrap_or_default(),
+            _ => files,
+        };
     }
     fn step(&mut self, delta: isize, cx: &mut Context<Self>) {
         if !self.choices.is_empty() {
@@ -1003,7 +1166,7 @@ impl Completion {
             .count();
         ix + headers
     }
-    fn show_tab(&mut self, tab: SlashTab, cx: &mut Context<Self>) {
+    fn show_tab(&mut self, tab: MenuTab, cx: &mut Context<Self>) {
         if self.tab_counts.is_none() {
             return;
         }
@@ -1126,6 +1289,7 @@ impl Completion {
                         sign_in: false,
                         group: String::new(),
                         command: true,
+                        card: None,
                     },
                 ));
             }
@@ -1174,6 +1338,7 @@ impl Completion {
                     sign_in: false,
                     group: String::new(),
                     command: true,
+                    card: None,
                 },
             ));
         }
@@ -1228,6 +1393,7 @@ impl Completion {
                     sign_in: false,
                     group: String::new(),
                     command: false,
+                    card: None,
                 },
             ));
         }
@@ -1245,28 +1411,31 @@ impl Completion {
         sort(&mut commands);
         sort(&mut skills);
         let best = |list: &[Ranked]| list.first().map(|(_, _, score, _)| *score);
-        if !self.tab_pinned {
+        if !self.tab_pinned || !matches!(self.tab, MenuTab::Commands | MenuTab::Skills) {
             self.tab = if !grouped && best(&skills) > best(&commands) {
-                SlashTab::Skills
+                MenuTab::Skills
             } else {
-                SlashTab::Commands
+                MenuTab::Commands
             };
         }
         // An empty tab gives way to the other, so a match is never hidden.
         match self.tab {
-            SlashTab::Commands if commands.is_empty() && !skills.is_empty() => {
-                self.tab = SlashTab::Skills
+            MenuTab::Commands if commands.is_empty() && !skills.is_empty() => {
+                self.tab = MenuTab::Skills
             }
-            SlashTab::Skills if skills.is_empty() && !commands.is_empty() => {
-                self.tab = SlashTab::Commands
+            MenuTab::Skills if skills.is_empty() && !commands.is_empty() => {
+                self.tab = MenuTab::Commands
             }
             _ => {}
         }
-        self.tab_counts = Some([commands.len(), skills.len()]);
+        self.tab_counts = Some(vec![
+            (MenuTab::Commands, commands.len()),
+            (MenuTab::Skills, skills.len()),
+        ]);
         self.grouped = grouped;
         let list = match self.tab {
-            SlashTab::Commands => commands,
-            SlashTab::Skills => skills,
+            MenuTab::Skills => skills,
+            _ => commands,
         };
         self.choices = list
             .into_iter()
@@ -1339,14 +1508,16 @@ impl Completion {
     }
 }
 impl Completion {
-    /// The slash menu's Commands and Skills tabs, with how many match.
-    fn tab_bar(&self, counts: [usize; 2], cx: &mut Context<Self>) -> impl IntoElement {
-        let tab = |id: &'static str, label: &'static str, tab: SlashTab, count: usize| {
+    /// The open menu's tabs, with how many match.
+    fn tab_bar(&self, counts: &[(MenuTab, usize)], cx: &mut Context<Self>) -> impl IntoElement {
+        let tab = |tab: MenuTab, count: usize| {
             let active = self.tab == tab;
             div()
-                .id(id)
+                .id(tab.id())
+                .debug_selector(move || tab.id().into())
                 .role(Role::Tab)
-                .aria_label(label)
+                .aria_label(tab.label())
+                .aria_selected(active)
                 .px_2p5()
                 .py_1()
                 .rounded_md()
@@ -1358,7 +1529,7 @@ impl Completion {
                 .hover(|s| s.bg(content(0.07)))
                 .text_size(px(12.))
                 .text_color(content(if active { 0.95 } else { 0.55 }))
-                .child(label)
+                .child(tab.label())
                 .child(
                     div()
                         .text_size(px(10.5))
@@ -1380,18 +1551,7 @@ impl Completion {
             .border_b_1()
             .border_color(content(0.07))
             .role(Role::TabList)
-            .child(tab(
-                "completion-tab-commands",
-                "Commands",
-                SlashTab::Commands,
-                counts[0],
-            ))
-            .child(tab(
-                "completion-tab-skills",
-                "Skills",
-                SlashTab::Skills,
-                counts[1],
-            ))
+            .children(counts.iter().map(|(t, n)| tab(*t, *n)))
     }
 }
 impl Render for Completion {
@@ -1446,11 +1606,14 @@ impl Render for Completion {
                 cx.stop_propagation();
             }))
             .on_action(cx.listener(|this, _: &SwitchTab, _, cx| {
-                let next = match this.tab {
-                    SlashTab::Commands => SlashTab::Skills,
-                    SlashTab::Skills => SlashTab::Commands,
-                };
-                this.show_tab(next, cx);
+                // The next tab of the open menu, round.
+                let tabs: Vec<MenuTab> = (this.tab_counts.iter())
+                    .flatten()
+                    .map(|(t, _)| *t)
+                    .collect();
+                if let Some(ix) = tabs.iter().position(|t| *t == this.tab) {
+                    this.show_tab(tabs[(ix + 1) % tabs.len()], cx);
+                }
                 cx.stop_propagation();
             }))
             .child(self.input.clone());
@@ -1461,7 +1624,9 @@ impl Render for Completion {
             root = root.child(crate::modal::window_overlay(window, dialog.clone()));
         }
         if open {
-            let slash = self.tab_counts.is_some();
+            let slash = self.tab_counts.is_some()
+                && matches!(self.tab, MenuTab::Commands | MenuTab::Skills);
+            let tabbed = self.tab_counts.is_some();
             let mut rows = Vec::with_capacity(self.choices.len() + 8);
             for (ix, choice) in self.choices.iter().enumerate() {
                 let new_section = ix == 0 || self.choices[ix - 1].group != choice.group;
@@ -1665,8 +1830,8 @@ impl Render for Completion {
                             .min_h_0()
                             .flex()
                             .flex_col()
-                            .map(|list| match self.tab_counts {
-                                Some(counts) => list.child(self.tab_bar(counts, cx)),
+                            .map(|list| match self.tab_counts.clone() {
+                                Some(counts) => list.child(self.tab_bar(&counts, cx)),
                                 None => list.child(
                                     div()
                                         .flex_shrink_0()
@@ -1697,9 +1862,10 @@ impl Render for Completion {
                                         .child(SharedString::from(if self.loading {
                                             "Loading…".to_owned()
                                         } else if self.tab_counts.is_some()
-                                            && self.tab == SlashTab::Skills
+                                            && self.tab != MenuTab::Commands
+                                            && self.tab != MenuTab::Files
                                         {
-                                            "No skills are installed for this project".to_owned()
+                                            self.tab.empty().to_owned()
                                         } else {
                                             self.error
                                                 .clone()
@@ -1718,7 +1884,7 @@ impl Render for Completion {
                                     .border_color(content(0.07))
                                     .text_size(px(10.))
                                     .text_color(content(0.35))
-                                    .child(if slash {
+                                    .child(if tabbed {
                                         "↑ ↓ navigate    ↵ / Tab select    ⇧Tab switch list    Esc dismiss"
                                     } else {
                                         "↑ ↓ navigate    ↵ / Tab select    Esc dismiss"
@@ -1780,7 +1946,7 @@ mod tests {
                     // The user's own skills are listed too, in the other tab;
                     // only ours matter.
                     let mut offered = Vec::new();
-                    for tab in [SlashTab::Commands, SlashTab::Skills] {
+                    for tab in [MenuTab::Commands, MenuTab::Skills] {
                         view.show_tab(tab, cx);
                         if view.tab != tab {
                             continue;
@@ -1872,10 +2038,13 @@ mod tests {
                         "/visualize",
                     ]
                 );
-                assert_eq!(view.tab, SlashTab::Commands);
-                assert_eq!(view.tab_counts, Some([12, 2]));
+                assert_eq!(view.tab, MenuTab::Commands);
+                assert_eq!(
+                    view.tab_counts,
+                    Some(vec![(MenuTab::Commands, 12), (MenuTab::Skills, 2)])
+                );
                 // The skills have their own tab, under their section.
-                view.show_tab(SlashTab::Skills, cx);
+                view.show_tab(MenuTab::Skills, cx);
                 let skills: Vec<_> = view
                     .choices
                     .iter()
@@ -1890,7 +2059,7 @@ mod tests {
         window
             .update(cx, |view, _, _| {
                 // Typing a skill's name shows the Skills tab on its own.
-                assert_eq!(view.tab, SlashTab::Skills);
+                assert_eq!(view.tab, MenuTab::Skills);
                 assert_eq!(view.choices.len(), 1);
                 assert_eq!(view.choices[0].insertion, "/alpha");
             })
@@ -1936,7 +2105,7 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |view, _, cx| {
-                assert_eq!(view.tab, SlashTab::Skills);
+                assert_eq!(view.tab, MenuTab::Skills);
                 let rows: Vec<_> = view
                     .choices
                     .iter()
@@ -1966,7 +2135,7 @@ mod tests {
         window
             .update(cx, |view, _, cx| {
                 assert_eq!(view.input.read(cx).content, "/review:quick ");
-                assert_eq!(view.tab, SlashTab::Commands);
+                assert_eq!(view.tab, MenuTab::Commands);
             })
             .unwrap();
     }
@@ -2328,6 +2497,90 @@ mod tests {
                     v.expand_mentions("see @README.md and @src/mod.rs\n> @README.md"),
                     "see @app/apps/README.md and @src/mod.rs\n> @README.md"
                 );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn the_mention_menu_has_files_notes_and_sprint_tabs(cx: &mut TestAppContext) {
+        use crate::sprint_board::model::tests::card;
+        use socode_core::integrations::Provider;
+        let window = window(cx);
+        window
+            .update(cx, |view, _, cx| {
+                view.files = vec![ProjectFile {
+                    name: "login.rs".into(),
+                    path: "/p/src/login.rs".into(),
+                    relative: "src/login.rs".into(),
+                }];
+                let mut fix = card("ENG-1", "Fix login redirect", Some("In Progress"));
+                fix.url = "https://linear.app/acme/issue/ENG-1".into();
+                fix.people = vec!["Zoë".into()];
+                view.sprint_cards = Some((
+                    Provider::Linear,
+                    vec![fix, card("ENG-2", "Export CSV", Some("Todo"))],
+                ));
+                view.input
+                    .update(cx, |input, cx| input.set_text("@".to_owned(), cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                assert_eq!(
+                    view.tab_counts,
+                    Some(vec![
+                        (MenuTab::Files, 1),
+                        (MenuTab::Notes, 0),
+                        (MenuTab::Sprint, 2)
+                    ])
+                );
+                assert_eq!(view.tab, MenuTab::Files);
+                view.show_tab(MenuTab::Sprint, cx);
+                let labels: Vec<_> = view.choices.iter().map(|c| c.label.clone()).collect();
+                assert_eq!(labels, ["Fix login redirect", "Export CSV"]);
+                assert_eq!(view.choices[0].detail, "ENG-1 · In Progress · Zoë");
+                // Typing searches the open tab's cards by title or id.
+                view.input
+                    .update(cx, |input, cx| input.set_text("@csv".to_owned(), cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, window, cx| {
+                assert_eq!(view.tab, MenuTab::Sprint, "a chosen tab stays");
+                assert_eq!(view.choices.len(), 1);
+                view.show_tab(MenuTab::Sprint, cx);
+                let ix = view
+                    .choices
+                    .iter()
+                    .position(|c| c.insertion == "@sprint/ENG-2")
+                    .unwrap();
+                view.pick(ix, window, cx);
+                assert_eq!(view.input.read(cx).content.as_str(), "@sprint/ENG-2 ");
+                let prompt = view.with_sprint_cards("Look at @sprint/ENG-1 please");
+                assert!(prompt.contains("Sprint cards mentioned (Linear):"), "{prompt}");
+                assert!(
+                    prompt.contains(
+                        "- @sprint/ENG-1: Fix login redirect (status In Progress; assigned to Zoë) https://linear.app/acme/issue/ENG-1"
+                    ),
+                    "{prompt}"
+                );
+                assert!(!prompt.contains("ENG-2"), "only the cards named");
+                // Without a sprint board, no Sprint tab.
+                view.sprint_cards = None;
+                view.input
+                    .update(cx, |input, cx| input.set_text("@".to_owned(), cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| {
+                let tabs: Vec<_> = (view.tab_counts.iter())
+                    .flatten()
+                    .map(|(t, _)| *t)
+                    .collect();
+                assert_eq!(tabs, [MenuTab::Files, MenuTab::Notes]);
             })
             .unwrap();
     }

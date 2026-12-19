@@ -108,7 +108,7 @@ resolver = "2"
 members = [".", "../socode-core", "../socode-cef", "../socode-browser", "../socode-ai", "../socode-plugins"]
 
 [workspace.package]
-version = "0.1.13"
+version = "0.1.15"
 edition = "2021"
 license = "Apache-2.0"
 

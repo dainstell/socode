@@ -5,7 +5,7 @@
 use super::{Event, SprintBoardView, header::button, menus};
 use crate::theme::*;
 use gpui::{AnyElement, Context, FontWeight, Role, SharedString, div, prelude::*, px};
-use socode_core::integrations::sprint;
+use socode_core::integrations::monday::sprint as monday_sprint;
 
 /// The first rows the picker lists; the search finds the rest.
 const PICKER_ROWS: usize = 200;
@@ -123,16 +123,19 @@ pub(super) fn state(
             "sprint-unavailable",
             "kanban",
             "Sprints are unavailable".into(),
-            "SOCode has no data folder to keep monday.com boards in.".into(),
+            "SOCode has no data folder to keep tracker boards in.".into(),
             Vec::new(),
         ));
     }
+    let provider = view.provider;
     let not_connected = || {
         (
-            "monday.com is not connected".to_owned(),
-            "Add your monday.com API token in Settings → Integrations to see your team's sprint, \
-             move cards and start work on them."
-                .to_owned(),
+            format!("{} is not connected", provider.label()),
+            format!(
+                "Add your {} API token in Settings → Integrations to see your team's sprint, \
+                 move cards and start work on them.",
+                provider.label()
+            ),
         )
     };
     if !view.resolved {
@@ -143,7 +146,7 @@ pub(super) fn state(
             let (title, body) = not_connected();
             return Some(panel(
                 "sprint-not-connected",
-                "inbox-monday",
+                super::provider_icon(provider),
                 title,
                 body,
                 vec![connect(cx)],
@@ -155,7 +158,7 @@ pub(super) fn state(
         let (title, body) = not_connected();
         return Some(panel(
             "sprint-not-connected",
-            "inbox-monday",
+            super::provider_icon(provider),
             title,
             body,
             vec![connect(cx)],
@@ -293,8 +296,8 @@ fn picker(view: &mut SprintBoardView, cx: &mut Context<SprintBoardView>) -> AnyE
         .collect();
     // Boards that look like a team's planning boards first.
     boards.sort_by_key(|b| {
-        let sprintish = sprint::parse_sprint_name(&b.name, today).is_some()
-            || sprint::looks_like_backlog(&b.name)
+        let sprintish = monday_sprint::parse_sprint_name(&b.name, today).is_some()
+            || monday_sprint::looks_like_backlog(&b.name)
             || b.name.to_lowercase().contains("task");
         !sprintish
     });
@@ -304,7 +307,7 @@ fn picker(view: &mut SprintBoardView, cx: &mut Context<SprintBoardView>) -> AnyE
         Some(error)
     } else if boards.is_empty() && view.boards.is_some() {
         Some(if query.is_empty() {
-            "No boards in this monday.com account".to_owned()
+            format!("No boards in this {} account", view.provider.label())
         } else {
             "No matching boards".to_owned()
         })
@@ -412,7 +415,8 @@ fn picker(view: &mut SprintBoardView, cx: &mut Context<SprintBoardView>) -> AnyE
                         .children(boards.into_iter().take(PICKER_ROWS).map(|board| {
                             let (id, name) = (board.id.clone(), board.name.clone());
                             let selector = format!("sprint-pick-{id}");
-                            let sprintish = sprint::parse_sprint_name(&board.name, today).is_some();
+                            let sprintish =
+                                monday_sprint::parse_sprint_name(&board.name, today).is_some();
                             div()
                                 .id(SharedString::from(selector.clone()))
                                 .debug_selector(move || selector.clone())

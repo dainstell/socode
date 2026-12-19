@@ -226,7 +226,7 @@ impl Shell {
     /// The bar's buttons over the rail's width, or stacked in the compact
     /// rail. The pill follows the rail as it slides.
     pub(super) fn mode_bar(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
-        let shown = self.workspace.mode_bar.shown.clone();
+        let shown = self.bar_modes();
         let position = self.mode_position();
         let browser = self.browser_presence();
         let light = crate::theme::is_light();

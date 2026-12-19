@@ -169,6 +169,7 @@ pub(crate) fn install(prefs: &crate::settings::Preferences, cx: &mut App) {
         ]),
         Menu::new("Help").items([
             MenuItem::action("What's New", WhatsNew),
+            MenuItem::action("Feature Tour", FeatureTour),
             MenuItem::separator(),
             MenuItem::action("View on GitHub", OpenUrl(REPO)),
             MenuItem::separator(),

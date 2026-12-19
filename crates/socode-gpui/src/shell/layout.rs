@@ -853,6 +853,24 @@ impl Shell {
                 d.child(self.right_panel_frame(panel, right_width, full, cx))
             })
     }
+    /// How tall the footer row along the window's bottom is, or 0 where the
+    /// body draws none (see `layout_body` and `classic_body`).
+    pub(super) fn footer_height(&self, cx: &gpui::App) -> f32 {
+        let classic = self.workspace.boxy_layout();
+        let own_body = self.settings.is_none()
+            && matches!(
+                self.workspace.mode,
+                crate::modes::AppMode::Sprint | crate::modes::AppMode::Plugin(_)
+            );
+        if self.browser_mode() || own_body || (classic && self.classic_surface_open(cx)) {
+            0.
+        } else if classic {
+            // `classic_body` sets its footer to 28.
+            28.
+        } else {
+            30.
+        }
+    }
     /// The usage chips with the terminal controls at the far end.
     fn footer_row(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let height = if self.workspace.boxy_layout() {
