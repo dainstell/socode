@@ -35,6 +35,11 @@ struct Inspector {
     _events: Subscription,
 }
 
+/// Content ink alpha of a resting kanban column.
+const COLUMN_FILL: f32 = 0.03;
+/// Content ink alpha of a hovered kanban card.
+const CARD_HOVER_FILL: f32 = 0.08;
+
 /// The gradient Blitzit marks Today and finished work with.
 fn teal() -> Hsla {
     rgb(0x3cc9c4).into()
@@ -635,11 +640,16 @@ impl KanbanBoard {
         let open_id = id.clone();
         let action = |name: &'static str, label: &'static str, glyph: &'static str| {
             icon_button(name, label, glyph)
+                .debug_selector(move || name.into())
                 .size(px(22.))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         };
         let actions =
             div()
+                .debug_selector({
+                    let id = id.clone();
+                    move || format!("kanban-actions-{id}")
+                })
                 .absolute()
                 .top(px(8.))
                 .right(px(8.))
@@ -647,7 +657,7 @@ impl KanbanBoard {
                 .items_center()
                 .gap(px(2.))
                 .rounded_md()
-                .bg(pane_fill())
+                .bg(opaque_ink(1. - (1. - COLUMN_FILL) * (1. - CARD_HOVER_FILL)))
                 .pl_1()
                 .child(
                     action("kanban-notes", "Notes", "note").on_click(cx.listener({
@@ -706,7 +716,7 @@ impl KanbanBoard {
             .rounded(px(10.))
             .border_1()
             .border_color(content(0.08))
-            .bg(content(if hovered { 0.08 } else { 0.05 }))
+            .bg(content(if hovered { CARD_HOVER_FILL } else { 0.05 }))
             .cursor(CursorStyle::OpenHand)
             .child(slot.probe())
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
@@ -1067,7 +1077,7 @@ impl KanbanBoard {
             .rounded(px(16.))
             .border_1()
             .border_color(if over { content(0.25) } else { content(0.08) })
-            .bg(content(if over { 0.06 } else { 0.03 }))
+            .bg(content(if over { 0.06 } else { COLUMN_FILL }))
             .overflow_hidden()
             // Today wears Blitzit's gradient along its top edge.
             .when(today, |d| {
