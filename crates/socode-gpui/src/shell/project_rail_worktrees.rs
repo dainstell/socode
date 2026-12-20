@@ -2723,4 +2723,148 @@ mod tests {
                 | ProjectRailRow::Subagent { last: true, .. }
         )));
     }
+
+    #[gpui::test]
+    fn hovering_a_rail_session_title_shows_its_full_title_in_a_tooltip(cx: &mut TestAppContext) {
+        let (f, mut visual) = fixture(cx);
+        let visual = &mut visual;
+        let direct_title = "Lead: Text appears up to a second late after leaving full screen and the window redraws";
+        let worktree_title = "Worktree: Investigate why long session titles wrap cleanly inside the shared chrome tooltip";
+        let other = f
+            .window
+            .update(visual, |shell, _, cx| {
+                let other = add_session_in(shell, &f.main, None, cx);
+                for (id, title) in [
+                    (f.direct, direct_title),
+                    (f.in_worktree, worktree_title),
+                    (other, "Short"),
+                ] {
+                    shell.session_summaries.get_mut(&id).unwrap().title = title.into();
+                    if let Some(view) = shell.sessions.get(&id) {
+                        view.update(cx, |v, _| v.summary.title = title.into());
+                    }
+                }
+                other
+            })
+            .unwrap();
+        expand(&f, visual, &[f.managed.as_str()]);
+
+        let hover = |visual: &mut VisualTestContext, position: gpui::Point<Pixels>| {
+            visual.simulate_mouse_move(position, None, gpui::Modifiers::default());
+            visual
+                .executor()
+                .advance_clock(std::time::Duration::from_secs(2));
+            visual.run_until_parked();
+            visual.refresh().unwrap();
+        };
+
+        assert!(visual.debug_bounds("theme-tip").is_none());
+
+        // Short titles show the tooltip too, on a single line.
+        let other_title_bounds =
+            at(visual, format!("rail-session-title-{other}")).expect("other title is drawn");
+        hover(visual, other_title_bounds.center());
+        let short_tip = visual
+            .debug_bounds("theme-tip")
+            .expect("hovering a short session title shows a tooltip");
+
+        // Moving away clears the tooltip before hovering the next title.
+        hover(visual, gpui::point(px(900.), px(600.)));
+        assert!(visual.debug_bounds("theme-tip").is_none());
+
+        // Hovering a long session title directly under the project shows the
+        // shared tooltip wrapped within 360pt.
+        let direct_title_bounds = at(visual, format!("rail-session-title-{}", f.direct))
+            .expect("direct session title is drawn");
+        hover(visual, direct_title_bounds.center());
+        let direct_tip = visual
+            .debug_bounds("theme-tip")
+            .expect("hovering the direct session title shows a tooltip");
+        assert!(
+            direct_tip.size.width <= px(360.),
+            "the tooltip stays within the shared 360pt max width: {direct_tip:?}"
+        );
+        assert!(
+            direct_tip.size.height > short_tip.size.height,
+            "a long title wraps onto more than one line: {direct_tip:?} vs {short_tip:?}"
+        );
+
+        hover(visual, gpui::point(px(900.), px(600.)));
+        assert!(visual.debug_bounds("theme-tip").is_none());
+
+        // Hovering a session listed under an expanded worktree also shows the tooltip.
+        let worktree_title_bounds = at(visual, format!("rail-session-title-{}", f.in_worktree))
+            .expect("worktree session title is drawn");
+        hover(visual, worktree_title_bounds.center());
+        let worktree_tip = visual
+            .debug_bounds("theme-tip")
+            .expect("hovering the worktree session title shows a tooltip");
+        assert!(
+            worktree_tip.size.width <= px(360.),
+            "the worktree tooltip stays within the shared 360pt max width: {worktree_tip:?}"
+        );
+        assert!(
+            worktree_tip.size.height > short_tip.size.height,
+            "a long worktree title wraps onto more than one line: {worktree_tip:?} vs {short_tip:?}"
+        );
+
+        // Hovering the status / archive area (outside the title) or the mark shows no tooltip.
+        let other_title_bounds =
+            at(visual, format!("rail-session-title-{other}")).expect("other title is drawn");
+        let other_archive_bounds =
+            at(visual, format!("rail-archive-{other}")).expect("other archive button is drawn");
+        assert!(!other_title_bounds.contains(&other_archive_bounds.center()));
+        hover(visual, other_archive_bounds.center());
+        assert!(
+            visual.debug_bounds("theme-tip").is_none(),
+            "hovering the status or archive area does not show the title tooltip"
+        );
+        let other_mark_bounds =
+            at(visual, format!("rail-session-mark-{other}")).expect("other mark is drawn");
+        assert!(!other_title_bounds.contains(&other_mark_bounds.center()));
+        hover(visual, other_mark_bounds.center());
+        assert!(
+            visual.debug_bounds("theme-tip").is_none(),
+            "hovering the provider/status mark does not show the title tooltip"
+        );
+
+        // Clicking the title still opens the session.
+        let target_title = at(visual, format!("rail-session-title-{}", f.in_worktree)).unwrap();
+        visual.simulate_click(target_title.center(), gpui::Modifiers::default());
+        visual.run_until_parked();
+        f.window
+            .update(visual, |shell, _, _| {
+                assert_eq!(shell.workspace.active, Some(f.in_worktree));
+            })
+            .unwrap();
+        let target_direct = at(visual, format!("rail-session-title-{}", f.direct)).unwrap();
+        visual.simulate_click(target_direct.center(), gpui::Modifiers::default());
+        visual.run_until_parked();
+        f.window
+            .update(visual, |shell, _, _| {
+                assert_eq!(shell.workspace.active, Some(f.direct));
+            })
+            .unwrap();
+
+        // While renaming in the rail, the row has no title tooltip.
+        f.window
+            .update(visual, |shell, w, cx| {
+                shell.start_rename_in(
+                    session_groups::RenameTarget::Session(f.direct),
+                    session_groups::RenameHost::Rail,
+                    w,
+                    cx,
+                );
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        assert!(at(visual, format!("rail-session-title-{}", f.direct)).is_none());
+        let renaming_row = at(visual, format!("rail-session-{}", f.direct)).unwrap();
+        hover(visual, renaming_row.center());
+        assert!(
+            visual.debug_bounds("theme-tip").is_none(),
+            "renaming a session row shows no title tooltip"
+        );
+    }
 }
