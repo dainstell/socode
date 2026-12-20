@@ -974,9 +974,12 @@ impl Shell {
                 None => d
                     .child(
                         div()
+                            .id(("rail-session-title", id as u64 as usize))
+                            .debug_selector(move || format!("rail-session-title-{id}"))
                             .flex_1()
                             .min_w_0()
                             .truncate()
+                            .tooltip(crate::theme::tip(title.clone()))
                             .child(SharedString::from(title)),
                     )
                     .when_some(subagents, |d, (count, chevron)| {
