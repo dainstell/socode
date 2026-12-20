@@ -3141,6 +3141,68 @@ mod tests {
     }
 
     #[gpui::test]
+    fn hovering_a_kanban_card_shows_its_action_strip_and_opens_notes(cx: &mut TestAppContext) {
+        use socode_core::kanban::Column;
+        let (window, mut visual) = new_board(cx);
+        let visual = &mut visual;
+        let title =
+            "Leaving full screen delays text updates by up to a full second across open panes";
+        let id = window
+            .update(visual, |notes, _, cx| {
+                notes.kanban.update(cx, |board, cx| {
+                    let mut next = Board::default();
+                    let id = next.add(title, 30, Column::Backlog, 1);
+                    board.load(&next.to_json(), cx);
+                    id
+                })
+            })
+            .unwrap();
+        visual.run_until_parked();
+
+        let actions_selector = Box::leak(format!("kanban-actions-{id}").into_boxed_str());
+        let card_selector = Box::leak(format!("kanban-card-{id}").into_boxed_str());
+        assert!(visual.debug_bounds(actions_selector).is_none());
+
+        let card = visual.debug_bounds(card_selector).expect("backlog card");
+        visual.simulate_mouse_move(card.center(), None, Default::default());
+        visual.run_until_parked();
+
+        let card = visual.debug_bounds(card_selector).expect("hovered card");
+        let strip = visual
+            .debug_bounds(actions_selector)
+            .expect("action strip appears on hover");
+        assert!(
+            strip.left() >= card.left()
+                && strip.right() <= card.right()
+                && strip.top() >= card.top()
+                && strip.bottom() <= card.bottom(),
+            "action strip lies inside the card: strip={strip:?}, card={card:?}"
+        );
+
+        click(visual, "kanban-notes");
+        assert!(visual.debug_bounds("kanban-task-dialog").is_some());
+        window
+            .update(visual, |notes, _, cx| {
+                assert_eq!(notes.kanban.read(cx).dialog_title(cx), title);
+                assert!(notes.kanban.update(cx, |board, cx| board.dismiss(cx)));
+            })
+            .unwrap();
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("kanban-task-dialog").is_none());
+
+        let away = visual
+            .debug_bounds("kanban-column-done")
+            .expect("done column")
+            .center();
+        visual.simulate_mouse_move(away, None, Default::default());
+        visual.run_until_parked();
+        assert!(
+            visual.debug_bounds(actions_selector).is_none(),
+            "moving the pointer away hides the action strip"
+        );
+    }
+
+    #[gpui::test]
     fn an_old_monday_note_opens_sprint_mode_and_the_type_is_gone(cx: &mut TestAppContext) {
         let (window, mut visual) = new_board(cx);
         let visual = &mut visual;

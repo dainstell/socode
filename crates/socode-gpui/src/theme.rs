@@ -827,6 +827,50 @@ mod composer_tests {
         assert!(!tweening());
         assert_eq!(accent_color(), app_accent);
     }
+
+    #[test]
+    fn opaque_ink_stays_opaque_on_glass_dark_and_light_themes() {
+        struct Restore(
+            Option<Tokens>,
+            Option<Tokens>,
+            Option<(Tokens, std::time::Instant)>,
+        );
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                TOKENS.with(|tokens| *tokens.borrow_mut() = self.0);
+                TARGET.with(|target| *target.borrow_mut() = self.1);
+                TWEEN.set(self.2);
+            }
+        }
+        let _restore = Restore(
+            TOKENS.with(|tokens| *tokens.borrow()),
+            TARGET.with(|target| *target.borrow()),
+            TWEEN.get(),
+        );
+        let mut preferences = crate::settings::Preferences {
+            theme: "dark".into(),
+            body_glass: true,
+            ..Default::default()
+        };
+        configure(&preferences, false);
+        assert_eq!(opaque_ink(0.11).a, 1.);
+        assert_eq!(rail_color(), opaque_ink(0.14));
+        if GLASS_PLATFORM {
+            assert!(
+                pane_fill().a < 1.,
+                "pane_fill stays translucent on a glass platform"
+            );
+        }
+
+        preferences.body_glass = false;
+        configure(&preferences, false);
+        assert_eq!(opaque_ink(0.11).a, 1.);
+
+        preferences.theme = "light".into();
+        configure(&preferences, false);
+        assert_eq!(opaque_ink(0.11).a, 1.);
+        assert_eq!(rail_color(), opaque_ink(0.14));
+    }
 }
 
 #[cfg(test)]
