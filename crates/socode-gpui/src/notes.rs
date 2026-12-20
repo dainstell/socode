@@ -3093,10 +3093,7 @@ mod tests {
                 let board = notes.kanban.read(cx);
                 let (dialog_title, dialog_notes) = board.dialog_fields();
                 assert!(dialog_title.focus_handle(cx).is_focused(window));
-                assert_eq!(
-                    dialog_title.read(cx).selection_range(),
-                    title.len()..title.len()
-                );
+                assert_eq!(dialog_title.read(cx).selection_range(), 0..0);
                 assert_eq!(dialog_notes.read(cx).selection_range(), 0..0);
                 dialog_notes.read(cx).cursor_anchor().expect("notes caret")
             })
@@ -3136,6 +3133,121 @@ mod tests {
                 assert_eq!(dialog_notes.read(cx).selection_range(), 0..0);
                 let reopened = dialog_notes.read(cx).cursor_anchor().expect("notes caret");
                 assert_eq!(reopened.origin.y, top_anchor.origin.y);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn task_dialog_wraps_long_title_and_opens_at_the_start(cx: &mut TestAppContext) {
+        use socode_core::kanban::Column;
+        let (window, mut visual) = new_board(cx);
+        let visual = &mut visual;
+        let long_title = "Investigate why leaving full screen makes every label in the sidebar and notes pane take up to a full second before repainting on macOS displays with mixed refresh rates and high pixel density";
+        let capped_title =
+            "Long task title words that wrap over more than six lines in the dialog "
+                .repeat(7)
+                .trim()
+                .to_owned();
+        let short_title = "Short title";
+        let (long_id, capped_id, short_id) = window
+            .update(visual, |notes, _, cx| {
+                notes.kanban.update(cx, |board, cx| {
+                    let mut next = Board::default();
+                    let long_id = next.add(long_title, 30, Column::Backlog, 1);
+                    let capped_id = next.add(&capped_title, 30, Column::Backlog, 2);
+                    let short_id = next.add(short_title, 15, Column::Backlog, 3);
+                    board.load(&next.to_json(), cx);
+                    (long_id, capped_id, short_id)
+                })
+            })
+            .unwrap();
+        visual.run_until_parked();
+
+        // A long title wraps onto multiple lines and opens at its first word.
+        window
+            .update(visual, |notes, window, cx| {
+                notes.kanban.update(cx, |board, cx| {
+                    board.open_dialog(long_id.clone(), window, cx)
+                });
+            })
+            .unwrap();
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("kanban-task-dialog").is_some());
+        let (top_anchor, long_bounds) = window
+            .update(visual, |notes, window, cx| {
+                let (dialog_title, _) = notes.kanban.read(cx).dialog_fields();
+                assert!(dialog_title.focus_handle(cx).is_focused(window));
+                let title = dialog_title.read(cx);
+                assert_eq!(title.selection_range(), 0..0);
+                let bounds = title.bounds().expect("title bounds");
+                let anchor = title.cursor_anchor().expect("title caret");
+                assert_eq!(anchor.origin, bounds.origin);
+                assert!(
+                    bounds.size.height > px(24.),
+                    "long title should wrap past one line: {bounds:?}"
+                );
+                (anchor, bounds)
+            })
+            .unwrap();
+        let end = long_title.len();
+        window
+            .update(visual, |notes, _, cx| {
+                let (dialog_title, _) = notes.kanban.read(cx).dialog_fields();
+                let dialog_title = dialog_title.clone();
+                dialog_title.update(cx, |input, cx| input.select_range(end..end, cx));
+            })
+            .unwrap();
+        visual.run_until_parked();
+        let end_anchor = window
+            .update(visual, |notes, _, cx| {
+                let (dialog_title, _) = notes.kanban.read(cx).dialog_fields();
+                dialog_title.read(cx).cursor_anchor().expect("title caret")
+            })
+            .unwrap();
+        assert!(
+            end_anchor.origin.y > top_anchor.origin.y,
+            "caret at end should sit on a lower wrapped line: top={top_anchor:?}, end={end_anchor:?}, bounds={long_bounds:?}"
+        );
+
+        // A very long title caps at six lines, opens at its first line, and keeps Save visible.
+        window
+            .update(visual, |notes, window, cx| {
+                notes.kanban.update(cx, |board, cx| {
+                    board.open_dialog(capped_id.clone(), window, cx)
+                });
+            })
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .update(visual, |notes, window, cx| {
+                let (dialog_title, _) = notes.kanban.read(cx).dialog_fields();
+                assert!(dialog_title.focus_handle(cx).is_focused(window));
+                let title = dialog_title.read(cx);
+                assert_eq!(title.selection_range(), 0..0);
+                let bounds = title.bounds().expect("title bounds");
+                let anchor = title.cursor_anchor().expect("title caret");
+                assert_eq!(anchor.origin, bounds.origin);
+                assert_eq!(bounds.size.height, px(24. * 6.));
+            })
+            .unwrap();
+        assert!(visual.debug_bounds("kanban-dialog-save").is_some());
+
+        // A short title stays one line tall.
+        window
+            .update(visual, |notes, window, cx| {
+                notes.kanban.update(cx, |board, cx| {
+                    board.open_dialog(short_id.clone(), window, cx)
+                });
+            })
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .update(visual, |notes, window, cx| {
+                let (dialog_title, _) = notes.kanban.read(cx).dialog_fields();
+                assert!(dialog_title.focus_handle(cx).is_focused(window));
+                let title = dialog_title.read(cx);
+                assert_eq!(title.selection_range(), 0..0);
+                assert_eq!(title.bounds().expect("title bounds").size.height, px(24.));
             })
             .unwrap();
     }
