@@ -581,83 +581,90 @@ fn replace_lines(
     Ok((out, total_matches))
 }
 
-fn replace_one_file(
-    path: &Path,
-    relative: String,
-    matcher: &RegexMatcher,
-    replacement: &str,
+struct ReplaceContext<'a> {
+    matcher: &'a RegexMatcher,
+    replacement: &'a str,
     regex: bool,
-    only_line: Option<u32>,
-    skip: &HashSet<String>,
-    skip_canonical: &HashSet<PathBuf>,
+    skip: &'a HashSet<String>,
+    skip_canonical: &'a HashSet<PathBuf>,
     dry_run: bool,
-    report: &Mutex<ReplaceReport>,
-) -> Result<(), String> {
-    let shown = crate::scm::path_to_js(path);
-    let record_skip = |reason: SkipReason| {
-        let mut guard = report.lock().unwrap_or_else(|p| p.into_inner());
-        guard.skipped.push(SkippedFile {
-            path: shown.clone(),
-            relative: relative.clone(),
-            reason,
-        });
-    };
-    let metadata = match std::fs::metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) => {
-            record_skip(SkipReason::Io(error.to_string()));
+    report: &'a Mutex<ReplaceReport>,
+}
+
+impl ReplaceContext<'_> {
+    fn replace_file(
+        &self,
+        path: &Path,
+        relative: String,
+        only_line: Option<u32>,
+    ) -> Result<(), String> {
+        let shown = crate::scm::path_to_js(path);
+        let record_skip = |reason: SkipReason| {
+            let mut guard = self.report.lock().unwrap_or_else(|p| p.into_inner());
+            guard.skipped.push(SkippedFile {
+                path: shown.clone(),
+                relative: relative.clone(),
+                reason,
+            });
+        };
+        let metadata = match std::fs::metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                record_skip(SkipReason::Io(error.to_string()));
+                return Ok(());
+            }
+        };
+        if metadata.len() > MAX_FILE_BYTES {
+            record_skip(SkipReason::TooLarge);
             return Ok(());
         }
-    };
-    if metadata.len() > MAX_FILE_BYTES {
-        record_skip(SkipReason::TooLarge);
-        return Ok(());
-    }
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            record_skip(SkipReason::Io(error.to_string()));
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                record_skip(SkipReason::Io(error.to_string()));
+                return Ok(());
+            }
+        };
+        if bytes.len() as u64 > MAX_FILE_BYTES {
+            record_skip(SkipReason::TooLarge);
             return Ok(());
         }
-    };
-    if bytes.len() as u64 > MAX_FILE_BYTES {
-        record_skip(SkipReason::TooLarge);
-        return Ok(());
-    }
-    if bytes.contains(&0) {
-        if matcher.is_match(&bytes).unwrap_or(false) {
-            record_skip(SkipReason::Binary);
-        }
-        return Ok(());
-    }
-    let text = match std::str::from_utf8(&bytes) {
-        Ok(text) => text,
-        Err(_) => {
-            if matcher.is_match(&bytes).unwrap_or(false) {
-                record_skip(SkipReason::NotUtf8);
+        if bytes.contains(&0) {
+            if self.matcher.is_match(&bytes).unwrap_or(false) {
+                record_skip(SkipReason::Binary);
             }
             return Ok(());
         }
-    };
-    let (replaced, matches) = replace_lines(text, matcher, replacement, regex, only_line)?;
-    if matches == 0 || replaced == bytes {
-        return Ok(());
-    }
-    if is_skipped(path, &shown, skip, skip_canonical) {
-        record_skip(SkipReason::UnsavedEdits);
-        return Ok(());
-    }
-    if !dry_run {
-        if let Err(error) = std::fs::write(path, &replaced) {
-            record_skip(SkipReason::Io(error.to_string()));
+        let text = match std::str::from_utf8(&bytes) {
+            Ok(text) => text,
+            Err(_) => {
+                if self.matcher.is_match(&bytes).unwrap_or(false) {
+                    record_skip(SkipReason::NotUtf8);
+                }
+                return Ok(());
+            }
+        };
+        let (replaced, matches) =
+            replace_lines(text, self.matcher, self.replacement, self.regex, only_line)?;
+        if matches == 0 || replaced == bytes {
             return Ok(());
         }
-        file_cache::invalidate(path);
+        if is_skipped(path, &shown, self.skip, self.skip_canonical) {
+            record_skip(SkipReason::UnsavedEdits);
+            return Ok(());
+        }
+        if !self.dry_run {
+            if let Err(error) = std::fs::write(path, &replaced) {
+                record_skip(SkipReason::Io(error.to_string()));
+                return Ok(());
+            }
+            file_cache::invalidate(path);
+        }
+        let mut guard = self.report.lock().unwrap_or_else(|p| p.into_inner());
+        guard.matches += matches;
+        guard.files += 1;
+        Ok(())
     }
-    let mut guard = report.lock().unwrap_or_else(|p| p.into_inner());
-    guard.matches += matches;
-    guard.files += 1;
-    Ok(())
 }
 
 fn relative_to_any(path: &Path, searches: &[SearchOptions]) -> String {
@@ -691,23 +698,21 @@ fn run_replace(
         .filter_map(|path| Path::new(path).canonicalize().ok())
         .collect();
     let report = Mutex::new(ReplaceReport::default());
+    let ctx = ReplaceContext {
+        matcher: &matcher,
+        replacement,
+        regex: first.regex,
+        skip,
+        skip_canonical: &skip_canonical,
+        dry_run,
+        report: &report,
+    };
 
     match target {
         ReplaceTarget::File(target_path) => {
             let path = Path::new(target_path);
             let relative = relative_to_any(path, searches);
-            replace_one_file(
-                path,
-                relative,
-                &matcher,
-                replacement,
-                first.regex,
-                None,
-                skip,
-                &skip_canonical,
-                dry_run,
-                &report,
-            )?;
+            ctx.replace_file(path, relative, None)?;
         }
         ReplaceTarget::Line {
             path: target_path,
@@ -715,18 +720,7 @@ fn run_replace(
         } => {
             let path = Path::new(target_path);
             let relative = relative_to_any(path, searches);
-            replace_one_file(
-                path,
-                relative,
-                &matcher,
-                replacement,
-                first.regex,
-                Some(*line),
-                skip,
-                &skip_canonical,
-                dry_run,
-                &report,
-            )?;
+            ctx.replace_file(path, relative, Some(*line))?;
         }
         ReplaceTarget::All => {
             let seen = Mutex::new(HashSet::<String>::new());
@@ -741,15 +735,7 @@ fn run_replace(
                     continue;
                 }
                 let filters = PathFilters::new(&options.include, &options.exclude)?;
-                let (matcher, filters, report, seen, skip_canonical, first_error) = (
-                    &matcher,
-                    &filters,
-                    &report,
-                    &seen,
-                    &skip_canonical,
-                    &first_error,
-                );
-                let regex = options.regex;
+                let (ctx, filters, seen, first_error) = (&ctx, &filters, &seen, &first_error);
                 walker_with_limit(root, options.include_ignored, filters.exclude.clone(), None)
                     .threads(search_threads())
                     .build_parallel()
@@ -780,7 +766,8 @@ fn run_replace(
                             }
                             let relative = relative.to_string_lossy().replace('\\', "/");
                             if metadata.len() > MAX_FILE_BYTES {
-                                let mut guard = report.lock().unwrap_or_else(|p| p.into_inner());
+                                let mut guard =
+                                    ctx.report.lock().unwrap_or_else(|p| p.into_inner());
                                 guard.skipped.push(SkippedFile {
                                     path: shown,
                                     relative,
@@ -788,18 +775,7 @@ fn run_replace(
                                 });
                                 return WalkState::Continue;
                             }
-                            if let Err(error) = replace_one_file(
-                                path,
-                                relative,
-                                matcher,
-                                replacement,
-                                regex,
-                                None,
-                                skip,
-                                skip_canonical,
-                                dry_run,
-                                report,
-                            ) {
+                            if let Err(error) = ctx.replace_file(path, relative, None) {
                                 let mut slot =
                                     first_error.lock().unwrap_or_else(|p| p.into_inner());
                                 if slot.is_none() {
