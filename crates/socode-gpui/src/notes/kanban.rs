@@ -162,8 +162,11 @@ impl KanbanBoard {
         let add_estimate = time_field("Estimated time", cx);
         let time_input = time_field("Time", cx);
         let dialog_title = cx.new(|cx| {
-            let mut input = Input::field("Task title", "Task title", content(0.35), cx);
+            let mut input = Input::title_field("Task title", "Task title", content(0.35), cx);
             input.set_font_size(18.);
+            input.set_line_height(24.);
+            input.set_min_height(24.);
+            input.set_max_height(24. * 6.);
             input.set_max_chars(kanban::MAX_TASK_TITLE);
             input
         });
@@ -447,8 +450,11 @@ impl KanbanBoard {
         };
         self.menu = None;
         self.commit_time(cx);
-        self.dialog_title
-            .update(cx, |input, cx| input.set_text(task.title.clone(), cx));
+        self.dialog_title.update(cx, |input, cx| {
+            input.set_text(task.title.clone(), cx);
+            // Put the caret at the start so long titles open at their first word.
+            input.select_range(0..0, cx);
+        });
         self.dialog_estimate.update(cx, |input, cx| {
             input.set_text(kanban::hhmm(task.estimate_min), cx)
         });

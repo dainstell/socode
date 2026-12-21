@@ -343,6 +343,8 @@ pub struct Input {
     focus: FocusHandle,
     height: f32,
     single_line: bool,
+    /// Wraps at the field width like a textarea, but never accepts line breaks.
+    one_paragraph: bool,
     read_only: bool,
     secret: bool,
     max_chars: Option<usize>,
@@ -406,6 +408,7 @@ impl Input {
             focus: cx.focus_handle(),
             height: MIN_HEIGHT,
             single_line: false,
+            one_paragraph: false,
             read_only: false,
             secret: false,
             max_chars: None,
@@ -461,6 +464,27 @@ impl Input {
         input.placeholder_alpha = Some(placeholder_color.a);
         // Picker search fields are `text-[13px]`.
         input.font_size = 13.;
+        input
+    }
+    /// A wrapping, one-paragraph field that submits on Enter and never takes
+    /// line breaks, such as a dialog's title. Only `placeholder_color`'s alpha
+    /// is kept; its ink follows the theme.
+    pub(crate) fn title_field(
+        label: impl Into<SharedString>,
+        placeholder: impl Into<SharedString>,
+        placeholder_color: Hsla,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut input = Self::new(cx);
+        input.label = label.into();
+        input.placeholder = placeholder.into();
+        input.placeholder_alpha = Some(placeholder_color.a);
+        input.one_paragraph = true;
+        input.font_size = 18.;
+        input.line_height = 24.;
+        input.height = 24.;
+        input.min_height = 24.;
+        input.max_height = 24. * 6.;
         input
     }
     /// The large single-line field heading a command panel.
@@ -680,6 +704,7 @@ impl Input {
     fn yields_navigation(&self, cx: &mut Context<Self>) -> bool {
         let yields = self.code.is_none()
             && !self.single_line
+            && !self.one_paragraph
             && self.content.is_empty()
             && !self.is_composing();
         if yields {
@@ -734,6 +759,10 @@ impl Input {
         let origin =
             bounds.origin + self.position(self.cursor()) - point(self.scroll_x, self.scroll_y);
         Some(Bounds::new(origin, size(px(1.), self.line_height())))
+    }
+    #[cfg(test)]
+    pub(crate) fn bounds(&self) -> Option<Bounds<Pixels>> {
+        self.bounds
     }
     pub(crate) fn completion_token(&self) -> Option<socode_core::composer::Token> {
         if self.is_composing() || !self.selection.is_empty() {
@@ -994,7 +1023,7 @@ impl Input {
         }
     }
     fn normalized<'a>(&self, text: &'a str) -> Cow<'a, str> {
-        if self.single_line && text.contains(['\r', '\n']) {
+        if (self.single_line || self.one_paragraph) && text.contains(['\r', '\n']) {
             Cow::Owned(text.replace("\r\n", " ").replace(['\r', '\n'], " "))
         } else {
             Cow::Borrowed(text)
@@ -1259,7 +1288,7 @@ impl Input {
     fn newline(&mut self, _: &Newline, w: &mut Window, cx: &mut Context<Self>) {
         if self.code.is_some() {
             self.new_line_below(cx);
-        } else if !self.single_line {
+        } else if !self.single_line && !self.one_paragraph {
             self.replace_text_in_range(None, "\n", w, cx);
         }
     }
@@ -2206,7 +2235,7 @@ impl Render for Input {
         div()
             .id("native-composer")
             .relative()
-            .role(if self.single_line {
+            .role(if self.single_line || self.one_paragraph {
                 Role::TextInput
             } else {
                 Role::MultilineTextInput
@@ -3037,6 +3066,124 @@ mod native_input_tests {
                 assert_eq!(input.cursor(), input.content.len());
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn title_field_wraps_caps_height_submits_on_enter_and_strips_line_breaks(
+        cx: &mut TestAppContext,
+    ) {
+        let window = cx.update(|cx| {
+            bind(cx);
+            crate::popover::bind(cx);
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.), px(0.)),
+                        size(px(260.), px(300.)),
+                    ))),
+                    ..Default::default()
+                },
+                |_, cx| {
+                    cx.new(|cx| {
+                        Input::title_field(
+                            "Task title",
+                            "Task title",
+                            crate::theme::content(0.35),
+                            cx,
+                        )
+                    })
+                },
+            )
+            .unwrap()
+        });
+        let input = window.root(cx).unwrap();
+        let submitted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        cx.update({
+            let submitted = submitted.clone();
+            |cx| {
+                cx.subscribe(&input, move |_, _: &Submitted, _| {
+                    submitted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                })
+                .detach();
+            }
+        });
+        window
+            .update(cx, |input, w, cx| w.focus(&input.focus, cx))
+            .unwrap();
+        cx.refresh().unwrap();
+
+        replace(window, "Short title", cx);
+        input.read_with(cx, |i, _| {
+            assert_eq!(i.bounds.unwrap().size.height, px(24.));
+            assert_eq!(i.lines.len(), 1);
+            assert!(i.lines[0].wrap_boundaries().is_empty());
+        });
+
+        // Enter submits; Shift+Enter and Alt+Enter leave the text unchanged.
+        cx.simulate_keystrokes(window.into(), "enter");
+        assert_eq!(submitted.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            input.read_with(cx, |i, _| i.content.to_string()),
+            "Short title"
+        );
+
+        cx.simulate_keystrokes(window.into(), "shift-enter alt-enter");
+        assert_eq!(submitted.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            input.read_with(cx, |i, _| i.content.to_string()),
+            "Short title"
+        );
+
+        // Line breaks in replaced, pasted or IME text become spaces.
+        replace(window, "first\nsecond\r\nthird", cx);
+        assert_eq!(
+            input.read_with(cx, |i, _| i.content.to_string()),
+            "first second third"
+        );
+        window
+            .update(cx, |i, w, cx| {
+                i.select_all(&SelectAll, w, cx);
+                cx.write_to_clipboard(ClipboardItem::new_string("alpha\r\nbeta\ngamma".into()));
+                i.paste(&Paste, w, cx);
+            })
+            .unwrap();
+        cx.refresh().unwrap();
+        assert_eq!(
+            input.read_with(cx, |i, _| i.content.to_string()),
+            "alpha beta gamma"
+        );
+        window
+            .update(cx, |i, w, cx| {
+                i.select_all(&SelectAll, w, cx);
+                i.replace_and_mark_text_in_range(None, "ime\ntext", None, w, cx);
+            })
+            .unwrap();
+        cx.refresh().unwrap();
+        assert_eq!(
+            input.read_with(cx, |i, _| i.content.to_string()),
+            "ime text"
+        );
+
+        // Long text wraps within one paragraph, caps at max_height, and opens at the top.
+        let long =
+            "A long task title that wraps across many visual lines inside the dialog. ".repeat(8);
+        replace(window, &long, cx);
+        input.read_with(cx, |i, _| {
+            assert_eq!(i.lines.len(), 1);
+            assert!(!i.lines[0].wrap_boundaries().is_empty());
+            assert_eq!(i.bounds.unwrap().size.height, px(i.max_height));
+            assert_eq!(i.scroll_x, px(0.));
+            assert!(i.scroll_y > px(0.));
+        });
+        window
+            .update(cx, |i, _, cx| i.select_range(0..0, cx))
+            .unwrap();
+        cx.refresh().unwrap();
+        input.read_with(cx, |i, _| {
+            assert_eq!(i.selection, 0..0);
+            assert_eq!(i.scroll_x, px(0.));
+            assert_eq!(i.scroll_y, px(0.));
+        });
     }
 
     #[gpui::test]
