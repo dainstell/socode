@@ -364,6 +364,10 @@ mod tests {
             assert_eq!(first(&format!("{m}-="), true), Some("browser::ZoomIn"));
             assert_eq!(first(&format!("{m}-0"), true), Some("browser::ResetZoom"));
             assert_eq!(
+                first(&format!("{m}-shift-r"), false),
+                Some("workspace::ReplaceInFiles")
+            );
+            assert_eq!(
                 first(&format!("{m}-shift-r"), true),
                 Some("browser::ReloadIgnoringCache")
             );

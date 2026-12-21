@@ -76,6 +76,7 @@ pub(crate) fn install(prefs: &crate::settings::Preferences, cx: &mut App) {
             MenuItem::action("Go to File…", GoToFile),
             MenuItem::action("Find in Files…", FindInFiles),
             MenuItem::action("Find in Files Panel…", SearchFiles),
+            MenuItem::action("Replace in Files…", ReplaceInFiles),
             MenuItem::action("Command Palette…", OpenCommandPalette),
             MenuItem::separator(),
             MenuItem::action("Save", Save),

@@ -45,6 +45,12 @@ pub(crate) const BINDINGS: &[Binding] = &[
         fixed: false,
     },
     Binding {
+        command: "App: Replace in Files",
+        keys: "⌘⇧R",
+        when: "Always",
+        fixed: false,
+    },
+    Binding {
         command: "App: Open Project",
         keys: "⌘O",
         when: "Always",
@@ -94,7 +100,7 @@ pub(crate) const BINDINGS: &[Binding] = &[
     },
     Binding {
         command: "View: Reload",
-        keys: "⌘⇧R",
+        keys: "",
         when: "Always",
         fixed: false,
     },
@@ -348,6 +354,9 @@ pub(crate) fn command_shortcut(p: &Preferences, command: &str) -> Option<String>
         Some(None) => None,
         None => {
             let keys = BINDINGS.iter().find(|r| r.command == command)?.keys;
+            if keys.is_empty() {
+                return None;
+            }
             Some(if cfg!(target_os = "macos") {
                 keys.into()
             } else {
@@ -591,7 +600,12 @@ impl SettingsView {
         vec![self.group(None,true,"Shortcuts",Some("Click a shortcut to record new keys. Press Delete while recording to disable it.".into()),Some(action),children)]
     }
     fn binding_label(&self, row: &Binding) -> String {
-        command_shortcut(&self.prefs, row.command).unwrap_or_else(|| "Disabled".into())
+        match self.prefs.keybindings.get(row.command) {
+            Some(Some(s)) => shortcut_label(s),
+            Some(None) => "Disabled".into(),
+            None if row.keys.is_empty() => String::new(),
+            None => command_shortcut(&self.prefs, row.command).unwrap_or_default(),
+        }
     }
     pub(in crate::settings) fn record_key(
         &mut self,

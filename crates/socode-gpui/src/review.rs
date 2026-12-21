@@ -787,6 +787,13 @@ impl ReviewPane {
             .filter(|e| e.read(cx).dirty || e.read(cx).saving)
             .collect()
     }
+    /// Paths of open files with edits not yet saved to disk.
+    pub(crate) fn unsaved_paths(&self, cx: &gpui::App) -> Vec<String> {
+        self.unsaved_editors(cx)
+            .into_iter()
+            .map(|editor| editor.read(cx).path.clone())
+            .collect()
+    }
     fn closing_editors(&self, cx: &gpui::App) -> Vec<Entity<FileEditor>> {
         let Some((target, others)) = self.pending_close else {
             return Vec::new();

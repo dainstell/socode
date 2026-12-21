@@ -40,11 +40,19 @@ pub(crate) fn reapply(cx: &mut App) {
 /// plugin aliases and shortcuts.
 pub(crate) fn builtin_action(name: &str, cx: &mut App) -> Option<Box<dyn gpui::Action>> {
     capture_defaults(cx);
-    cx.global::<Defaults>()
+    if let Some(action) = cx
+        .global::<Defaults>()
         .bindings
         .iter()
         .find(|b| command(b) == Some(name))
         .map(|b| b.action().boxed_clone())
+    {
+        return Some(action);
+    }
+    if name == "View: Reload" {
+        return Some(Box::new(crate::shell::Reload));
+    }
+    None
 }
 
 fn apply_overrides(overrides: &HashMap<String, Option<String>>, cx: &mut App) {
@@ -86,6 +94,25 @@ fn apply_overrides(overrides: &HashMap<String, Option<String>>, cx: &mut App) {
         {
             bindings.push(custom);
         }
+    }
+    // Commands without a default shortcut (such as View: Reload) can still be
+    // bound by a user override.
+    let workspace_predicate = baseline
+        .iter()
+        .find(|b| command(b) == Some("App: Replace in Files"))
+        .and_then(|b| b.predicate());
+    if let Some(Some(shortcut)) = prefs_keybindings.get("View: Reload")
+        && rebound.insert(("View: Reload", "workspace::Reload"))
+        && let Ok(custom) = KeyBinding::load(
+            shortcut,
+            Box::new(crate::shell::Reload),
+            workspace_predicate.clone(),
+            false,
+            None,
+            &gpui::DummyKeyboardMapper,
+        )
+    {
+        bindings.push(custom);
     }
     // Plugin shortcuts come last and only on keys nothing else uses, so
     // they never take a key from the app or from the user's overrides.
@@ -155,6 +182,7 @@ fn command(binding: &KeyBinding) -> Option<&'static str> {
         "workspace::OpenSettings" => "App: Settings",
         "workspace::SearchEverywhere" => "App: Search",
         "workspace::FindInFiles" => "App: Find in Files",
+        "workspace::ReplaceInFiles" => "App: Replace in Files",
         "workspace::OpenProject" => "App: Open Project",
         "workspace::ToggleSidebar" => "App: Toggle Sidebar",
         "workspace::ToggleRightPanel" => "App: Toggle Session Sidebar",
