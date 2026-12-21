@@ -5,7 +5,10 @@
 //! from memory.
 use grep_matcher::{Captures, Matcher};
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
-use grep_searcher::{sinks::Lossy, BinaryDetection, SearcherBuilder};
+use grep_searcher::{
+    sinks::{Bytes, Lossy},
+    BinaryDetection, SearcherBuilder,
+};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::{WalkBuilder, WalkState};
 use serde::{Deserialize, Serialize};
@@ -591,6 +594,34 @@ struct ReplaceContext<'a> {
     report: &'a Mutex<ReplaceReport>,
 }
 
+/// Checks whether an oversized file contains at least one match without
+/// loading the entire file into memory.
+fn oversized_file_matches(
+    path: &Path,
+    matcher: &RegexMatcher,
+    only_line: Option<u32>,
+) -> std::io::Result<bool> {
+    let file = std::fs::File::open(path)?;
+    let mut matched = false;
+    let mut searcher = SearcherBuilder::new()
+        .binary_detection(BinaryDetection::none())
+        .line_number(true)
+        .build();
+    let sink = Bytes(|line_num, _| {
+        if let Some(target) = only_line {
+            if line_num == target as u64 {
+                matched = true;
+                return Ok(false);
+            }
+            return Ok(line_num < target as u64);
+        }
+        matched = true;
+        Ok(false)
+    });
+    searcher.search_file(matcher, &file, sink)?;
+    Ok(matched)
+}
+
 impl ReplaceContext<'_> {
     fn replace_file(
         &self,
@@ -615,7 +646,11 @@ impl ReplaceContext<'_> {
             }
         };
         if metadata.len() > MAX_FILE_BYTES {
-            record_skip(SkipReason::TooLarge);
+            match oversized_file_matches(path, self.matcher, only_line) {
+                Ok(true) => record_skip(SkipReason::TooLarge),
+                Ok(false) => {}
+                Err(error) => record_skip(SkipReason::Io(error.to_string())),
+            }
             return Ok(());
         }
         let bytes = match std::fs::read(path) {
@@ -626,7 +661,9 @@ impl ReplaceContext<'_> {
             }
         };
         if bytes.len() as u64 > MAX_FILE_BYTES {
-            record_skip(SkipReason::TooLarge);
+            if self.matcher.is_match(&bytes).unwrap_or(false) {
+                record_skip(SkipReason::TooLarge);
+            }
             return Ok(());
         }
         if bytes.contains(&0) {
@@ -747,9 +784,9 @@ fn run_replace(
                             let Ok(entry) = entry else {
                                 return WalkState::Continue;
                             };
-                            let Some(metadata) = searched_file(&entry) else {
+                            if searched_file(&entry).is_none() {
                                 return WalkState::Continue;
-                            };
+                            }
                             let path = entry.path();
                             let Ok(relative) = path.strip_prefix(root) else {
                                 return WalkState::Continue;
@@ -765,16 +802,6 @@ fn run_replace(
                                 }
                             }
                             let relative = relative.to_string_lossy().replace('\\', "/");
-                            if metadata.len() > MAX_FILE_BYTES {
-                                let mut guard =
-                                    ctx.report.lock().unwrap_or_else(|p| p.into_inner());
-                                guard.skipped.push(SkippedFile {
-                                    path: shown,
-                                    relative,
-                                    reason: SkipReason::TooLarge,
-                                });
-                                return WalkState::Continue;
-                            }
                             if let Err(error) = ctx.replace_file(path, relative, None) {
                                 let mut slot =
                                     first_error.lock().unwrap_or_else(|p| p.into_inner());
@@ -1495,17 +1522,28 @@ mod tests {
         let binary = root.join("bin.dat");
         let unrelated_binary = root.join("image.png");
         let dirty = root.join("dirty.txt");
-        let huge = root.join("huge.txt");
+        let huge_no_match = root.join("huge_no_match.txt");
+        let huge_match = root.join("huge_match.txt");
 
         std::fs::write(&ok, "needle\n").unwrap();
         std::fs::write(&non_utf8, b"\xff\xfeneedle\n").unwrap();
         std::fs::write(&binary, b"\0needle\n").unwrap();
         std::fs::write(&unrelated_binary, b"\x89PNG\0\0\0").unwrap();
         std::fs::write(&dirty, "needle\n").unwrap();
-        std::fs::File::create(&huge)
+        // Oversized file without the query must not be reported as skipped.
+        std::fs::File::create(&huge_no_match)
             .unwrap()
             .set_len(MAX_FILE_BYTES + 1)
             .unwrap();
+        // Oversized file containing the query is reported as TooLarge and left untouched.
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut file = std::fs::File::create(&huge_match).unwrap();
+            file.seek(SeekFrom::Start(MAX_FILE_BYTES)).unwrap();
+            file.write_all(b"needle\n").unwrap();
+        }
+        let huge_match_len = std::fs::metadata(&huge_match).unwrap().len();
+        assert!(huge_match_len > MAX_FILE_BYTES);
 
         let mut skip = HashSet::new();
         skip.insert(crate::scm::path_to_js(&dirty));
@@ -1534,7 +1572,22 @@ mod tests {
         assert_eq!(std::fs::read(&non_utf8).unwrap(), b"\xff\xfeneedle\n");
         assert_eq!(std::fs::read(&binary).unwrap(), b"\0needle\n");
         assert_eq!(std::fs::read_to_string(&dirty).unwrap(), "needle\n");
-        assert_eq!(std::fs::metadata(&huge).unwrap().len(), MAX_FILE_BYTES + 1);
+        assert_eq!(
+            std::fs::metadata(&huge_no_match).unwrap().len(),
+            MAX_FILE_BYTES + 1
+        );
+        assert_eq!(
+            std::fs::metadata(&huge_match).unwrap().len(),
+            huge_match_len
+        );
+        {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut file = std::fs::File::open(&huge_match).unwrap();
+            file.seek(SeekFrom::Start(MAX_FILE_BYTES)).unwrap();
+            let mut tail = Vec::new();
+            file.read_to_end(&mut tail).unwrap();
+            assert_eq!(tail, b"needle\n", "oversized matching file stays untouched");
+        }
 
         let reasons: Vec<(&str, &SkipReason)> = report
             .skipped
@@ -1547,7 +1600,7 @@ mod tests {
                 ("bad_utf8.txt", &SkipReason::NotUtf8),
                 ("bin.dat", &SkipReason::Binary),
                 ("dirty.txt", &SkipReason::UnsavedEdits),
-                ("huge.txt", &SkipReason::TooLarge),
+                ("huge_match.txt", &SkipReason::TooLarge),
             ]
         );
     }

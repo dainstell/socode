@@ -532,13 +532,17 @@ impl ProjectSearch {
     }
 
     fn format_replace_status(report: &ReplaceReport) -> (String, Option<(String, String)>) {
-        let replaced = format!(
-            "Replaced {} match{} in {} file{}",
-            report.matches,
-            if report.matches == 1 { "" } else { "es" },
-            report.files,
-            if report.files == 1 { "" } else { "s" },
-        );
+        let replaced = if report.matches == 0 {
+            "Nothing to replace".to_owned()
+        } else {
+            format!(
+                "Replaced {} match{} in {} file{}",
+                report.matches,
+                if report.matches == 1 { "" } else { "es" },
+                report.files,
+                if report.files == 1 { "" } else { "s" },
+            )
+        };
         let skipped = (!report.skipped.is_empty()).then(|| {
             let label = format!(
                 "{} file{} skipped",
@@ -2086,6 +2090,9 @@ mod tests {
             assert_eq!((report.matches, report.files), (0, 0));
             assert_eq!(report.skipped[0].path, dirty_path);
             assert_eq!(report.skipped[0].reason, project::SkipReason::UnsavedEdits);
+            let (status, skipped) = ProjectSearch::format_replace_status(report);
+            assert_eq!(status, "Nothing to replace");
+            assert_eq!(skipped.unwrap().0, "1 file skipped");
         });
     }
 
