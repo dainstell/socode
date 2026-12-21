@@ -3,13 +3,13 @@
 //! ripgrep honour it, and binary files (any NUL byte) are skipped. Files are
 //! read through `file_cache`, so a project searched once is searched again
 //! from memory.
-use grep_matcher::Matcher;
-use grep_regex::RegexMatcherBuilder;
+use grep_matcher::{Captures, Matcher};
+use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{sinks::Lossy, BinaryDetection, SearcherBuilder};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::{WalkBuilder, WalkState};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
@@ -83,6 +83,55 @@ pub struct SearchMatch {
 pub struct SearchResult {
     pub matches: Vec<SearchMatch>,
     pub truncated: bool,
+}
+
+/// Which files or lines a project replace operates on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReplaceTarget {
+    /// Every file matched by the search options.
+    All,
+    /// Every match in this single file path.
+    File(String),
+    /// Every match on this 1-based line of this single file path.
+    Line { path: String, line: u32 },
+}
+
+/// Why a file was skipped during a project replace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SkipReason {
+    UnsavedEdits,
+    NotUtf8,
+    Binary,
+    TooLarge,
+    Io(String),
+}
+
+impl SkipReason {
+    pub fn description(&self) -> String {
+        match self {
+            Self::UnsavedEdits => "unsaved edits in open editor".into(),
+            Self::NotUtf8 => "not valid UTF-8".into(),
+            Self::Binary => "binary file".into(),
+            Self::TooLarge => "larger than 16 MiB".into(),
+            Self::Io(error) => error.clone(),
+        }
+    }
+}
+
+/// One file that could not be replaced and why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkippedFile {
+    pub path: String,
+    pub relative: String,
+    pub reason: SkipReason,
+}
+
+/// Summary of a replace (or dry-run count) across one or more projects.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReplaceReport {
+    pub matches: usize,
+    pub files: usize,
+    pub skipped: Vec<SkippedFile>,
 }
 
 /// Byte ranges for the first highlighted match in each project-search preview.
@@ -281,6 +330,15 @@ fn enters(dir: &Path, include_ignored: bool) -> bool {
 /// The walk over the files a search reads. Folders that `exclude` leaves out
 /// are not entered.
 fn walker(root: &Path, include_ignored: bool, exclude: Option<Gitignore>) -> WalkBuilder {
+    walker_with_limit(root, include_ignored, exclude, Some(MAX_FILE_BYTES))
+}
+
+fn walker_with_limit(
+    root: &Path,
+    include_ignored: bool,
+    exclude: Option<Gitignore>,
+    max_filesize: Option<u64>,
+) -> WalkBuilder {
     let respect = !include_ignored;
     let top = root.to_path_buf();
     let mut walk = WalkBuilder::new(root);
@@ -292,7 +350,7 @@ fn walker(root: &Path, include_ignored: bool, exclude: Option<Gitignore>) -> Wal
         .parents(respect)
         // A folder that is not a repository still has its `.gitignore` read.
         .require_git(false)
-        .max_filesize(Some(MAX_FILE_BYTES))
+        .max_filesize(max_filesize)
         .filter_entry(move |entry| {
             if !entry.file_type().is_some_and(|kind| kind.is_dir()) || entry.depth() == 0 {
                 return true;
@@ -307,6 +365,17 @@ fn walker(root: &Path, include_ignored: bool, exclude: Option<Gitignore>) -> Wal
             !excluded && enters(entry.path(), include_ignored)
         });
     walk
+}
+
+/// Builds the matcher shared by project search and project replace.
+fn build_matcher(options: &SearchOptions, query: &str) -> Result<RegexMatcher, String> {
+    RegexMatcherBuilder::new()
+        .case_insensitive(!options.case_sensitive)
+        .word(options.whole_word)
+        .fixed_strings(!options.regex)
+        .line_terminator(Some(b'\n'))
+        .build(query)
+        .map_err(|error| error.to_string())
 }
 
 /// The metadata of a walked entry that is a file to search.
@@ -325,13 +394,7 @@ fn walk_search(
     report: &(dyn Fn(&[SearchMatch]) + Sync),
     threads: usize,
 ) -> Result<SearchResult, String> {
-    let matcher = RegexMatcherBuilder::new()
-        .case_insensitive(!options.case_sensitive)
-        .word(options.whole_word)
-        .fixed_strings(!options.regex)
-        .line_terminator(Some(b'\n'))
-        .build(query)
-        .map_err(|error| error.to_string())?;
+    let matcher = build_matcher(options, query)?;
     let filters = PathFilters::new(&options.include, &options.exclude)?;
 
     let found = Mutex::new(Vec::new());
@@ -423,6 +486,342 @@ fn walk_search(
     let truncated = full.load(Ordering::Relaxed) || matches.len() > MAX_MATCHES;
     matches.truncate(MAX_MATCHES);
     Ok(SearchResult { matches, truncated })
+}
+
+/// Counts every replacement that [`replace_in_projects`] would perform,
+/// without writing any file.
+pub fn count_replacements(
+    searches: &[SearchOptions],
+    replacement: &str,
+    target: &ReplaceTarget,
+    skip: &HashSet<String>,
+    cancel: &AtomicBool,
+) -> Result<ReplaceReport, String> {
+    run_replace(searches, replacement, target, skip, cancel, true)
+}
+
+/// Replaces matches across the given projects according to `target`, leaving
+/// paths in `skip`, non-UTF-8 files, binary files and oversized files intact.
+pub fn replace_in_projects(
+    searches: &[SearchOptions],
+    replacement: &str,
+    target: &ReplaceTarget,
+    skip: &HashSet<String>,
+    cancel: &AtomicBool,
+) -> Result<ReplaceReport, String> {
+    run_replace(searches, replacement, target, skip, cancel, false)
+}
+
+fn is_skipped(
+    path: &Path,
+    shown: &str,
+    skip: &HashSet<String>,
+    skip_canonical: &HashSet<PathBuf>,
+) -> bool {
+    if skip.is_empty() {
+        return false;
+    }
+    if skip.contains(shown) {
+        return true;
+    }
+    !skip_canonical.is_empty()
+        && path
+            .canonicalize()
+            .is_ok_and(|canonical| skip_canonical.contains(&canonical))
+}
+
+fn replace_lines(
+    text: &str,
+    matcher: &RegexMatcher,
+    replacement: &str,
+    regex: bool,
+    only_line: Option<u32>,
+) -> Result<(Vec<u8>, usize), String> {
+    let (bom, body) = match text.strip_prefix('\u{feff}') {
+        Some(rest) => ("\u{feff}", rest),
+        None => ("", text),
+    };
+    let mut out = Vec::with_capacity(text.len());
+    out.extend_from_slice(bom.as_bytes());
+    let mut total_matches = 0usize;
+    let mut caps = matcher.new_captures().map_err(|error| error.to_string())?;
+    for (index, chunk) in body.split_inclusive('\n').enumerate() {
+        let line_num = (index + 1) as u32;
+        let (line, ending) = if let Some(stripped) = chunk.strip_suffix("\r\n") {
+            (stripped, "\r\n")
+        } else if let Some(stripped) = chunk.strip_suffix('\n') {
+            (stripped, "\n")
+        } else {
+            (chunk, "")
+        };
+        if only_line.is_some_and(|target| target != line_num) {
+            out.extend_from_slice(chunk.as_bytes());
+            continue;
+        }
+        let mut line_matches = 0usize;
+        matcher
+            .replace_with_captures(line.as_bytes(), &mut caps, &mut out, |caps, dst| {
+                line_matches += 1;
+                if regex {
+                    caps.interpolate(
+                        |name| matcher.capture_index(name),
+                        line.as_bytes(),
+                        replacement.as_bytes(),
+                        dst,
+                    );
+                } else {
+                    dst.extend_from_slice(replacement.as_bytes());
+                }
+                true
+            })
+            .map_err(|error| error.to_string())?;
+        total_matches += line_matches;
+        out.extend_from_slice(ending.as_bytes());
+    }
+    Ok((out, total_matches))
+}
+
+fn replace_one_file(
+    path: &Path,
+    relative: String,
+    matcher: &RegexMatcher,
+    replacement: &str,
+    regex: bool,
+    only_line: Option<u32>,
+    skip: &HashSet<String>,
+    skip_canonical: &HashSet<PathBuf>,
+    dry_run: bool,
+    report: &Mutex<ReplaceReport>,
+) -> Result<(), String> {
+    let shown = crate::scm::path_to_js(path);
+    let record_skip = |reason: SkipReason| {
+        let mut guard = report.lock().unwrap_or_else(|p| p.into_inner());
+        guard.skipped.push(SkippedFile {
+            path: shown.clone(),
+            relative: relative.clone(),
+            reason,
+        });
+    };
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            record_skip(SkipReason::Io(error.to_string()));
+            return Ok(());
+        }
+    };
+    if metadata.len() > MAX_FILE_BYTES {
+        record_skip(SkipReason::TooLarge);
+        return Ok(());
+    }
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            record_skip(SkipReason::Io(error.to_string()));
+            return Ok(());
+        }
+    };
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        record_skip(SkipReason::TooLarge);
+        return Ok(());
+    }
+    if bytes.contains(&0) {
+        if matcher.is_match(&bytes).unwrap_or(false) {
+            record_skip(SkipReason::Binary);
+        }
+        return Ok(());
+    }
+    let text = match std::str::from_utf8(&bytes) {
+        Ok(text) => text,
+        Err(_) => {
+            if matcher.is_match(&bytes).unwrap_or(false) {
+                record_skip(SkipReason::NotUtf8);
+            }
+            return Ok(());
+        }
+    };
+    let (replaced, matches) = replace_lines(text, matcher, replacement, regex, only_line)?;
+    if matches == 0 || replaced == bytes {
+        return Ok(());
+    }
+    if is_skipped(path, &shown, skip, skip_canonical) {
+        record_skip(SkipReason::UnsavedEdits);
+        return Ok(());
+    }
+    if !dry_run {
+        if let Err(error) = std::fs::write(path, &replaced) {
+            record_skip(SkipReason::Io(error.to_string()));
+            return Ok(());
+        }
+        file_cache::invalidate(path);
+    }
+    let mut guard = report.lock().unwrap_or_else(|p| p.into_inner());
+    guard.matches += matches;
+    guard.files += 1;
+    Ok(())
+}
+
+fn relative_to_any(path: &Path, searches: &[SearchOptions]) -> String {
+    for options in searches {
+        let root = crate::scm::expand_home(Path::new(&options.cwd));
+        if let Ok(relative) = path.strip_prefix(&root) {
+            return relative.to_string_lossy().replace('\\', "/");
+        }
+    }
+    crate::scm::path_to_js(path)
+}
+
+fn run_replace(
+    searches: &[SearchOptions],
+    replacement: &str,
+    target: &ReplaceTarget,
+    skip: &HashSet<String>,
+    cancel: &AtomicBool,
+    dry_run: bool,
+) -> Result<ReplaceReport, String> {
+    let Some(first) = searches.first() else {
+        return Ok(ReplaceReport::default());
+    };
+    let query = first.query.trim();
+    if query.is_empty() || cancel.load(Ordering::Acquire) {
+        return Ok(ReplaceReport::default());
+    }
+    let matcher = build_matcher(first, query)?;
+    let skip_canonical: HashSet<PathBuf> = skip
+        .iter()
+        .filter_map(|path| Path::new(path).canonicalize().ok())
+        .collect();
+    let report = Mutex::new(ReplaceReport::default());
+
+    match target {
+        ReplaceTarget::File(target_path) => {
+            let path = Path::new(target_path);
+            let relative = relative_to_any(path, searches);
+            replace_one_file(
+                path,
+                relative,
+                &matcher,
+                replacement,
+                first.regex,
+                None,
+                skip,
+                &skip_canonical,
+                dry_run,
+                &report,
+            )?;
+        }
+        ReplaceTarget::Line {
+            path: target_path,
+            line,
+        } => {
+            let path = Path::new(target_path);
+            let relative = relative_to_any(path, searches);
+            replace_one_file(
+                path,
+                relative,
+                &matcher,
+                replacement,
+                first.regex,
+                Some(*line),
+                skip,
+                &skip_canonical,
+                dry_run,
+                &report,
+            )?;
+        }
+        ReplaceTarget::All => {
+            let seen = Mutex::new(HashSet::<String>::new());
+            let first_error = Mutex::new(None::<String>);
+            for options in searches {
+                if cancel.load(Ordering::Acquire) {
+                    break;
+                }
+                let expanded = crate::scm::expand_home(Path::new(&options.cwd));
+                let root = expanded.as_path();
+                if !crate::files::is_indexable_root(root) {
+                    continue;
+                }
+                let filters = PathFilters::new(&options.include, &options.exclude)?;
+                let (matcher, filters, report, seen, skip_canonical, first_error) = (
+                    &matcher,
+                    &filters,
+                    &report,
+                    &seen,
+                    &skip_canonical,
+                    &first_error,
+                );
+                let regex = options.regex;
+                walker_with_limit(root, options.include_ignored, filters.exclude.clone(), None)
+                    .threads(search_threads())
+                    .build_parallel()
+                    .run(|| {
+                        Box::new(move |entry| {
+                            if cancel.load(Ordering::Relaxed) {
+                                return WalkState::Quit;
+                            }
+                            let Ok(entry) = entry else {
+                                return WalkState::Continue;
+                            };
+                            let Some(metadata) = searched_file(&entry) else {
+                                return WalkState::Continue;
+                            };
+                            let path = entry.path();
+                            let Ok(relative) = path.strip_prefix(root) else {
+                                return WalkState::Continue;
+                            };
+                            if !filters.allow(relative) {
+                                return WalkState::Continue;
+                            }
+                            let shown = crate::scm::path_to_js(path);
+                            {
+                                let mut seen = seen.lock().unwrap_or_else(|p| p.into_inner());
+                                if !seen.insert(shown.clone()) {
+                                    return WalkState::Continue;
+                                }
+                            }
+                            let relative = relative.to_string_lossy().replace('\\', "/");
+                            if metadata.len() > MAX_FILE_BYTES {
+                                let mut guard = report.lock().unwrap_or_else(|p| p.into_inner());
+                                guard.skipped.push(SkippedFile {
+                                    path: shown,
+                                    relative,
+                                    reason: SkipReason::TooLarge,
+                                });
+                                return WalkState::Continue;
+                            }
+                            if let Err(error) = replace_one_file(
+                                path,
+                                relative,
+                                matcher,
+                                replacement,
+                                regex,
+                                None,
+                                skip,
+                                skip_canonical,
+                                dry_run,
+                                report,
+                            ) {
+                                let mut slot =
+                                    first_error.lock().unwrap_or_else(|p| p.into_inner());
+                                if slot.is_none() {
+                                    *slot = Some(error);
+                                }
+                                return WalkState::Quit;
+                            }
+                            WalkState::Continue
+                        })
+                    });
+                if let Some(error) = first_error.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                    return Err(error);
+                }
+            }
+        }
+    }
+
+    let mut result = report.into_inner().unwrap_or_else(|p| p.into_inner());
+    result
+        .skipped
+        .sort_by(|a, b| a.relative.cmp(&b.relative).then(a.path.cmp(&b.path)));
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -883,5 +1282,360 @@ mod tests {
         let mut opts = options("é");
         opts.whole_word = true;
         assert_eq!(find_on_line("café é!", "é", &opts), Some(6));
+    }
+
+    fn root_options(root: &Path, query: &str) -> SearchOptions {
+        SearchOptions {
+            cwd: root.to_string_lossy().into_owned(),
+            ..options(query)
+        }
+    }
+
+    #[test]
+    fn replace_literal_honors_include_exclude_and_keeps_dollar_literal() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("application/api")).unwrap();
+        std::fs::create_dir_all(root.join("ignored_dir")).unwrap();
+        std::fs::write(
+            root.join("application/api/users.py"),
+            "call(\"company_identity_management/create_user\")\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("config.json"),
+            "{\"a\": \"company_identity_management/create_user\", \"b\": \"company_identity_management/create_user\"}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("ignored_dir/other.json"),
+            "\"company_identity_management/create_user\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("notes.txt"),
+            "company_identity_management/create_user\n",
+        )
+        .unwrap();
+
+        let mut opts = root_options(root, "company_identity_management/create_user");
+        opts.include = Some("application/api, *.json".into());
+        opts.exclude = Some("ignored_dir".into());
+        let cancel = AtomicBool::new(false);
+        let skip = HashSet::new();
+
+        let counted = count_replacements(
+            std::slice::from_ref(&opts),
+            "company_identity_management/add_user$1",
+            &ReplaceTarget::All,
+            &skip,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!((counted.matches, counted.files), (3, 2));
+        assert!(counted.skipped.is_empty());
+
+        let report = replace_in_projects(
+            std::slice::from_ref(&opts),
+            "company_identity_management/add_user$1",
+            &ReplaceTarget::All,
+            &skip,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(report, counted);
+
+        assert_eq!(
+            std::fs::read_to_string(root.join("application/api/users.py")).unwrap(),
+            "call(\"company_identity_management/add_user$1\")\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("config.json")).unwrap(),
+            "{\"a\": \"company_identity_management/add_user$1\", \"b\": \"company_identity_management/add_user$1\"}\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("ignored_dir/other.json")).unwrap(),
+            "\"company_identity_management/create_user\"\n",
+            "excluded folder stays untouched"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("notes.txt")).unwrap(),
+            "company_identity_management/create_user\n",
+            "file outside include filter stays untouched"
+        );
+        // Empty replacement deletes matches.
+        let mut del_opts = root_options(root, "add_user$1");
+        del_opts.include = Some("application/api".into());
+        let deleted =
+            replace_in_projects(&[del_opts], "", &ReplaceTarget::All, &skip, &cancel).unwrap();
+        assert_eq!((deleted.matches, deleted.files), (1, 1));
+        assert_eq!(
+            std::fs::read_to_string(root.join("application/api/users.py")).unwrap(),
+            "call(\"company_identity_management/\")\n"
+        );
+    }
+
+    #[test]
+    fn replace_case_insensitive_and_whole_word_match_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let file = root.join("words.txt");
+        std::fs::write(&file, "Foo bar_foo (FOO) foo. foobar\n").unwrap();
+
+        let mut opts = root_options(root, "foo");
+        opts.case_sensitive = false;
+        opts.whole_word = true;
+        let cancel = AtomicBool::new(false);
+
+        let found = search_project(root, &opts, &cancel).unwrap();
+        assert_eq!(found.matches.len(), 1);
+
+        let report = replace_in_projects(
+            std::slice::from_ref(&opts),
+            "baz",
+            &ReplaceTarget::All,
+            &HashSet::new(),
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!((report.matches, report.files), (3, 1));
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "baz bar_foo (baz) baz. foobar\n"
+        );
+
+        // Same-length rewrite invalidates file_cache so search sees disk immediately.
+        let after = search_project(root, &opts, &cancel).unwrap();
+        assert!(after.matches.is_empty());
+    }
+
+    #[test]
+    fn replace_regex_expands_numbered_named_and_whole_captures() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let file = root.join("routes.rs");
+        std::fs::write(
+            &file,
+            "route(\"v1\", \"users\")\nroute(\"v2\", \"items\")\n",
+        )
+        .unwrap();
+
+        let mut opts = root_options(root, r#"route\("(?P<ver>v\d+)", "(\w+)"\)"#);
+        opts.regex = true;
+        let report = replace_in_projects(
+            &[opts],
+            "api_${ver}_$2 /* $0 */",
+            &ReplaceTarget::All,
+            &HashSet::new(),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!((report.matches, report.files), (2, 1));
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "api_v1_users /* route(\"v1\", \"users\") */\napi_v2_items /* route(\"v2\", \"items\") */\n"
+        );
+    }
+
+    #[test]
+    fn replace_all_goes_past_the_search_match_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("big.txt"), "needle\n".repeat(650)).unwrap();
+        let opts = root_options(root, "needle");
+        let cancel = AtomicBool::new(false);
+
+        let search = search_project(root, &opts, &cancel).unwrap();
+        assert_eq!(search.matches.len(), MAX_MATCHES);
+        assert!(search.truncated);
+
+        let counted = count_replacements(
+            std::slice::from_ref(&opts),
+            "fixed",
+            &ReplaceTarget::All,
+            &HashSet::new(),
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!((counted.matches, counted.files), (650, 1));
+
+        let report = replace_in_projects(
+            std::slice::from_ref(&opts),
+            "fixed",
+            &ReplaceTarget::All,
+            &HashSet::new(),
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(report, counted);
+        assert_eq!(
+            std::fs::read_to_string(root.join("big.txt")).unwrap(),
+            "fixed\n".repeat(650)
+        );
+    }
+
+    #[test]
+    fn replace_preserves_crlf_bom_missing_final_newline_and_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let file = root.join("script.sh");
+        let initial = "\u{feff}old line 1\r\nkeep line 2\r\nold line 3";
+        std::fs::write(&file, initial.as_bytes()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let mut opts = root_options(root, r"old.*");
+        opts.regex = true;
+        let report = replace_in_projects(
+            &[opts],
+            "new",
+            &ReplaceTarget::All,
+            &HashSet::new(),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!((report.matches, report.files), (2, 1));
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            "\u{feff}new\r\nkeep line 2\r\nnew".as_bytes()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755);
+        }
+    }
+
+    #[test]
+    fn replace_skips_and_reports_non_utf8_binary_and_unsaved_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let ok = root.join("ok.txt");
+        let non_utf8 = root.join("bad_utf8.txt");
+        let binary = root.join("bin.dat");
+        let unrelated_binary = root.join("image.png");
+        let dirty = root.join("dirty.txt");
+        let huge = root.join("huge.txt");
+
+        std::fs::write(&ok, "needle\n").unwrap();
+        std::fs::write(&non_utf8, b"\xff\xfeneedle\n").unwrap();
+        std::fs::write(&binary, b"\0needle\n").unwrap();
+        std::fs::write(&unrelated_binary, b"\x89PNG\0\0\0").unwrap();
+        std::fs::write(&dirty, "needle\n").unwrap();
+        std::fs::File::create(&huge)
+            .unwrap()
+            .set_len(MAX_FILE_BYTES + 1)
+            .unwrap();
+
+        let mut skip = HashSet::new();
+        skip.insert(crate::scm::path_to_js(&dirty));
+
+        let opts = root_options(root, "needle");
+        let cancel = AtomicBool::new(false);
+        let counted = count_replacements(
+            std::slice::from_ref(&opts),
+            "done",
+            &ReplaceTarget::All,
+            &skip,
+            &cancel,
+        )
+        .unwrap();
+        let report = replace_in_projects(
+            std::slice::from_ref(&opts),
+            "done",
+            &ReplaceTarget::All,
+            &skip,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(report, counted);
+        assert_eq!((report.matches, report.files), (1, 1));
+        assert_eq!(std::fs::read_to_string(&ok).unwrap(), "done\n");
+        assert_eq!(std::fs::read(&non_utf8).unwrap(), b"\xff\xfeneedle\n");
+        assert_eq!(std::fs::read(&binary).unwrap(), b"\0needle\n");
+        assert_eq!(std::fs::read_to_string(&dirty).unwrap(), "needle\n");
+        assert_eq!(std::fs::metadata(&huge).unwrap().len(), MAX_FILE_BYTES + 1);
+
+        let reasons: Vec<(&str, &SkipReason)> = report
+            .skipped
+            .iter()
+            .map(|s| (s.relative.as_str(), &s.reason))
+            .collect();
+        assert_eq!(
+            reasons,
+            vec![
+                ("bad_utf8.txt", &SkipReason::NotUtf8),
+                ("bin.dat", &SkipReason::Binary),
+                ("dirty.txt", &SkipReason::UnsavedEdits),
+                ("huge.txt", &SkipReason::TooLarge),
+            ]
+        );
+    }
+
+    #[test]
+    fn replace_one_file_and_one_line_touch_nothing_else_and_skip_stale_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let first = root.join("first.txt");
+        let second = root.join("second.txt");
+        std::fs::write(&first, "needle one\nneedle two needle\nneedle three\n").unwrap();
+        std::fs::write(&second, "needle other\n").unwrap();
+
+        let opts = root_options(root, "needle");
+        let cancel = AtomicBool::new(false);
+        let skip = HashSet::new();
+
+        // One-line target changes only that line (both matches on line 2).
+        let line_report = replace_in_projects(
+            std::slice::from_ref(&opts),
+            "hit",
+            &ReplaceTarget::Line {
+                path: crate::scm::path_to_js(&first),
+                line: 2,
+            },
+            &skip,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!((line_report.matches, line_report.files), (2, 1));
+        assert_eq!(
+            std::fs::read_to_string(&first).unwrap(),
+            "needle one\nhit two hit\nneedle three\n"
+        );
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "needle other\n");
+
+        // Running the same one-line target again when it no longer matches writes nothing.
+        let stale_report = replace_in_projects(
+            std::slice::from_ref(&opts),
+            "hit",
+            &ReplaceTarget::Line {
+                path: crate::scm::path_to_js(&first),
+                line: 2,
+            },
+            &skip,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!((stale_report.matches, stale_report.files), (0, 0));
+
+        // One-file target changes all remaining matches in first.txt, leaving second.txt alone.
+        let file_report = replace_in_projects(
+            std::slice::from_ref(&opts),
+            "hit",
+            &ReplaceTarget::File(crate::scm::path_to_js(&first)),
+            &skip,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!((file_report.matches, file_report.files), (2, 1));
+        assert_eq!(
+            std::fs::read_to_string(&first).unwrap(),
+            "hit one\nhit two hit\nhit three\n"
+        );
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "needle other\n");
     }
 }

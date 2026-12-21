@@ -188,6 +188,15 @@ pub(crate) fn kept(path: &Path) -> bool {
         .contains_key(path)
 }
 
+/// Drops a cached entry after writing the file so the next search reads the
+/// updated bytes even if the file length and timestamp match.
+pub(crate) fn invalidate(path: &Path) {
+    let mut cache = CACHE.write().unwrap_or_else(|p| p.into_inner());
+    if let Some(removed) = cache.entries.remove(path) {
+        cache.bytes -= removed.cost();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
