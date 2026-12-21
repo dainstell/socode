@@ -6,23 +6,28 @@ use crate::{
     theme::*,
 };
 use gpui::{
-    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, HighlightStyle, Role,
-    ScrollHandle, StyledText, Subscription, Task, Window, div, point, prelude::*, px, rgb,
+    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, HighlightStyle,
+    MouseButton, PromptLevel, Role, ScrollHandle, SharedString, StyledText, Subscription, Task,
+    Window, div, point, prelude::*, px, rgb,
 };
 use socode_core::{
     composer,
     files::ProjectFile,
-    search::project::{self, SearchMatch, SearchOptions},
+    search::project::{self, ReplaceReport, ReplaceTarget, SearchMatch, SearchOptions},
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ops::Range,
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
+
+/// Returns the paths of files currently open in editors with unsaved edits.
+pub(crate) type UnsavedPaths = Rc<dyn Fn(&App) -> HashSet<String>>;
 
 fn accent(alpha: f32) -> gpui::Hsla {
     let mut color = accent_color();
@@ -93,6 +98,11 @@ pub(crate) struct ProjectSearch {
     /// Files whose name or path matches the query, best first.
     name_hits: Vec<ProjectFile>,
     query: Entity<Input>,
+    replacement: Entity<Input>,
+    replace_open: bool,
+    replacing: bool,
+    replace_report: Option<ReplaceReport>,
+    unsaved_paths: Option<UnsavedPaths>,
     include: Entity<Input>,
     exclude: Entity<Input>,
     case_sensitive: bool,
@@ -137,6 +147,11 @@ impl ProjectSearch {
             input.set_font_size(12.);
             input
         });
+        let replacement = cx.new(|cx| {
+            let mut input = Input::field("Replace", "Replace", content(0.35), cx);
+            input.set_font_size(12.);
+            input
+        });
         let include = cx.new(|cx| {
             let mut input = Input::field("files to include", "files to include", content(0.35), cx);
             input.set_font_size(11.);
@@ -170,6 +185,11 @@ impl ProjectSearch {
             files_task: None,
             name_hits: Vec::new(),
             query,
+            replacement,
+            replace_open: false,
+            replacing: false,
+            replace_report: None,
+            unsaved_paths: None,
             include,
             exclude,
             case_sensitive: false,
@@ -188,6 +208,34 @@ impl ProjectSearch {
         }
     }
 
+    pub(crate) fn with_unsaved_paths(mut self, provider: Option<UnsavedPaths>) -> Self {
+        self.unsaved_paths = provider;
+        self
+    }
+
+    /// Switches to Content mode, shows the Replace row, and focuses Search
+    /// (or Replace when Search already has text) with its text selected.
+    pub(crate) fn open_replace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let switching = self.mode != Mode::Content;
+        self.mode = Mode::Content;
+        self.replace_open = true;
+        if switching {
+            self.refresh(cx);
+        } else {
+            cx.notify();
+        }
+        let target = if self.query.read(cx).content.trim().is_empty() {
+            &self.query
+        } else {
+            &self.replacement
+        };
+        target.update(cx, |input, cx| {
+            let length = input.content.len();
+            input.select_range(0..length, cx);
+        });
+        window.focus(&target.focus_handle(cx), cx);
+    }
+
     pub(crate) fn focus(&self, window: &mut Window, cx: &mut App) {
         self.query.update(cx, |input, cx| {
             let length = input.content.len();
@@ -197,7 +245,7 @@ impl ProjectSearch {
     }
 
     pub(crate) fn is_composing(&self, cx: &App) -> bool {
-        [&self.query, &self.include, &self.exclude]
+        [&self.query, &self.replacement, &self.include, &self.exclude]
             .into_iter()
             .any(|input| input.read(cx).is_composing())
     }
@@ -263,6 +311,11 @@ impl ProjectSearch {
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.replace_report = None;
+        self.refresh_inner(false, cx);
+    }
+
+    fn refresh_inner(&mut self, immediate: bool, cx: &mut Context<Self>) {
         self.cancel.store(true, Ordering::Release);
         self.cancel = Arc::new(AtomicBool::new(false));
         self.debounce = None;
@@ -291,6 +344,11 @@ impl ProjectSearch {
         }
         self.name_hits.clear();
         if self.active {
+            if immediate {
+                let roots = self.roots.clone();
+                self.start(options, roots, cx);
+                return;
+            }
             let check = self.cancel.clone();
             self.debounce = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor()
@@ -305,6 +363,201 @@ impl ProjectSearch {
             }));
         }
         cx.notify();
+    }
+
+    fn unsaved_paths(&self, cx: &App) -> HashSet<String> {
+        self.unsaved_paths
+            .as_ref()
+            .map_or_else(HashSet::new, |provider| provider(cx))
+    }
+
+    fn searches_for_roots(&self, cx: &App) -> Vec<SearchOptions> {
+        let options = self.options(cx);
+        self.search_roots(cx)
+            .into_iter()
+            .map(|root| SearchOptions {
+                cwd: root,
+                ..options.clone()
+            })
+            .collect()
+    }
+
+    fn request_replace_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.replacing || self.cwd.is_empty() || self.cwd == "~" {
+            return;
+        }
+        let options = self.options(cx);
+        if options.query.is_empty() {
+            return;
+        }
+        let searches = self.searches_for_roots(cx);
+        let replacement = self.replacement.read(cx).content.to_string();
+        let skip = self.unsaved_paths(cx);
+        self.replacing = true;
+        self.error = None;
+        self.replace_report = None;
+        cx.notify();
+        let count_searches = searches.clone();
+        let count_replacement = replacement.clone();
+        let count_work = cx.background_executor().spawn(async move {
+            project::count_replacements(
+                &count_searches,
+                &count_replacement,
+                &ReplaceTarget::All,
+                &skip,
+                &AtomicBool::new(false),
+            )
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let counted = count_work.await;
+            let counted = match counted {
+                Ok(report) => report,
+                Err(error) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.replacing = false;
+                        this.error = Some(error);
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            if counted.matches == 0 {
+                let _ = this.update(cx, |this, cx| {
+                    this.replacing = false;
+                    if !counted.skipped.is_empty() {
+                        this.replace_report = Some(counted);
+                    }
+                    cx.notify();
+                });
+                return;
+            }
+            let message = format!(
+                "Replace {} match{} in {} file{}?",
+                counted.matches,
+                if counted.matches == 1 { "" } else { "es" },
+                counted.files,
+                if counted.files == 1 { "" } else { "s" },
+            );
+            let detail = (!counted.skipped.is_empty()).then(|| {
+                format!(
+                    "{} file{} with unsaved edits or unsupported content will be skipped.",
+                    counted.skipped.len(),
+                    if counted.skipped.len() == 1 { "" } else { "s" },
+                )
+            });
+            let answer = cx.update(|window, cx| {
+                window.prompt(
+                    PromptLevel::Warning,
+                    &message,
+                    detail.as_deref(),
+                    &["Replace", "Cancel"],
+                    cx,
+                )
+            });
+            let Ok(answer) = answer else {
+                let _ = this.update(cx, |this, cx| {
+                    this.replacing = false;
+                    cx.notify();
+                });
+                return;
+            };
+            if !matches!(answer.await, Ok(0)) {
+                let _ = this.update(cx, |this, cx| {
+                    this.replacing = false;
+                    cx.notify();
+                });
+                return;
+            }
+            let skip = this
+                .read_with(cx, |this, cx| this.unsaved_paths(cx))
+                .unwrap_or_default();
+            let replace_work = cx.background_executor().spawn(async move {
+                project::replace_in_projects(
+                    &searches,
+                    &replacement,
+                    &ReplaceTarget::All,
+                    &skip,
+                    &AtomicBool::new(false),
+                )
+            });
+            let result = replace_work.await;
+            let _ = this.update(cx, |this, cx| this.finish_replace(result, cx));
+        })
+        .detach();
+    }
+
+    fn replace_target(&mut self, target: ReplaceTarget, cx: &mut Context<Self>) {
+        if self.replacing || self.cwd.is_empty() || self.cwd == "~" {
+            return;
+        }
+        let options = self.options(cx);
+        if options.query.is_empty() {
+            return;
+        }
+        let searches = self.searches_for_roots(cx);
+        let replacement = self.replacement.read(cx).content.to_string();
+        let skip = self.unsaved_paths(cx);
+        self.replacing = true;
+        self.error = None;
+        self.replace_report = None;
+        cx.notify();
+        let work = cx.background_executor().spawn(async move {
+            project::replace_in_projects(
+                &searches,
+                &replacement,
+                &target,
+                &skip,
+                &AtomicBool::new(false),
+            )
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| this.finish_replace(result, cx));
+        })
+        .detach();
+    }
+
+    fn finish_replace(&mut self, result: Result<ReplaceReport, String>, cx: &mut Context<Self>) {
+        self.replacing = false;
+        match result {
+            Ok(report) => {
+                self.replace_report = Some(report);
+                self.refresh_inner(true, cx);
+            }
+            Err(error) => {
+                self.error = Some(error);
+                cx.notify();
+            }
+        }
+    }
+
+    fn format_replace_status(report: &ReplaceReport) -> (String, Option<(String, String)>) {
+        let replaced = format!(
+            "Replaced {} match{} in {} file{}",
+            report.matches,
+            if report.matches == 1 { "" } else { "es" },
+            report.files,
+            if report.files == 1 { "" } else { "s" },
+        );
+        let skipped = (!report.skipped.is_empty()).then(|| {
+            let label = format!(
+                "{} file{} skipped",
+                report.skipped.len(),
+                if report.skipped.len() == 1 { "" } else { "s" },
+            );
+            let mut details = report
+                .skipped
+                .iter()
+                .take(20)
+                .map(|item| format!("{}: {}", item.relative, item.reason.description()))
+                .collect::<Vec<_>>()
+                .join("\n");
+            if report.skipped.len() > 20 {
+                details.push_str(&format!("\n… and {} more", report.skipped.len() - 20));
+            }
+            (label, details)
+        });
+        (replaced, skipped)
     }
 
     /// Lists the project's files once (again if the excluded-files setting changes).
@@ -546,10 +799,18 @@ impl Render for ProjectSearch {
                 .into_any_element();
         }
         let typed = !self.query.read(cx).content.trim().is_empty();
-        let status = if self.loading {
+        let busy = self.loading || self.replacing;
+        let mut skipped_note: Option<(String, String)> = None;
+        let status = if self.replacing {
+            "Replacing…".to_owned()
+        } else if self.loading {
             "Searching…".to_owned()
         } else if let Some(error) = &self.error {
             error.clone()
+        } else if let Some(report) = &self.replace_report {
+            let (text, skipped) = Self::format_replace_status(report);
+            skipped_note = skipped;
+            text
         } else if !typed {
             match self.mode {
                 Mode::Files => "Type part of a file name".to_owned(),
@@ -647,11 +908,19 @@ impl Render for ProjectSearch {
                 })
                 .collect()
         };
+        let replace_open = self.replace_open;
         let groups = self
             .groups
             .iter()
             .enumerate()
             .map(|(group_index, group)| {
+                let header_group =
+                    SharedString::from(format!("project-search-group-hdr-{group_index}"));
+                let file_path = group
+                    .matches
+                    .first()
+                    .map(|m| m.source.path.clone())
+                    .unwrap_or_default();
                 div()
                     .debug_selector(move || format!("project-search-group-{group_index}"))
                     .w_full()
@@ -661,6 +930,7 @@ impl Render for ProjectSearch {
                     .border_color(stroke())
                     .child(
                         div()
+                            .group(header_group.clone())
                             .flex()
                             .min_w_0()
                             .items_center()
@@ -691,6 +961,48 @@ impl Render for ProjectSearch {
                                         .child(project),
                                 )
                             })
+                            .when(replace_open && !file_path.is_empty(), |d| {
+                                let path = file_path.clone();
+                                d.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .invisible()
+                                        .group_hover(header_group, |s| s.visible())
+                                        .child(
+                                            div()
+                                                .id(("project-search-replace-file", group_index))
+                                                .debug_selector(move || {
+                                                    format!(
+                                                        "project-search-replace-file-{group_index}"
+                                                    )
+                                                })
+                                                .role(Role::Button)
+                                                .aria_label("Replace in file")
+                                                .tooltip(tip("Replace in file"))
+                                                .size(px(20.))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .rounded(px(4.))
+                                                .cursor_pointer()
+                                                .text_color(content(0.6))
+                                                .hover(|s| {
+                                                    s.bg(content(0.1)).text_color(content(1.))
+                                                })
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.replace_target(
+                                                        ReplaceTarget::File(path.clone()),
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child(icon("replace", 12.)),
+                                        ),
+                                )
+                            })
                             .child(
                                 div()
                                     .rounded_full()
@@ -713,6 +1025,11 @@ impl Render for ProjectSearch {
                             .child(group.relative.clone()),
                     )
                     .children(group.matches.iter().enumerate().map(|(index, matched)| {
+                        let row_group = SharedString::from(format!(
+                            "project-search-row-{group_index}-{index}"
+                        ));
+                        let line_path = matched.source.path.clone();
+                        let line_num = matched.source.line;
                         let text = StyledText::new(matched.source.preview.trim_end().to_owned())
                             .with_highlights(matched.highlight.clone().map(|range| {
                                 (
@@ -726,6 +1043,7 @@ impl Render for ProjectSearch {
                             }));
                         div()
                             .id(("project-search-match", group_index * 501 + index))
+                            .group(row_group.clone())
                             .debug_selector(move || {
                                 format!("project-search-match-{group_index}-{index}")
                             })
@@ -765,6 +1083,53 @@ impl Render for ProjectSearch {
                                     .text_color(content(0.8))
                                     .child(text),
                             )
+                            .when(replace_open, |d| {
+                                d.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .invisible()
+                                        .group_hover(row_group, |s| s.visible())
+                                        .child(
+                                            div()
+                                                .id((
+                                                    "project-search-replace-line",
+                                                    group_index * 501 + index,
+                                                ))
+                                                .debug_selector(move || {
+                                                    format!(
+                                                        "project-search-replace-line-{group_index}-{index}"
+                                                    )
+                                                })
+                                                .role(Role::Button)
+                                                .aria_label("Replace")
+                                                .tooltip(tip("Replace"))
+                                                .size(px(20.))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .rounded(px(4.))
+                                                .cursor_pointer()
+                                                .text_color(content(0.6))
+                                                .hover(|s| {
+                                                    s.bg(content(0.1)).text_color(content(1.))
+                                                })
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.replace_target(
+                                                        ReplaceTarget::Line {
+                                                            path: line_path.clone(),
+                                                            line: line_num,
+                                                        },
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child(icon("replace", 12.)),
+                                        ),
+                                )
+                            })
                             .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
                                 this.pick(group_index, index, event.click_count() >= 2, cx);
                             }))
@@ -942,21 +1307,121 @@ impl Render for ProjectSearch {
                             .flex()
                             .items_center()
                             .gap_1()
-                            .rounded(px(6.))
-                            .border_1()
-                            .border_color(content(0.1))
-                            .bg(content(0.05))
-                            .pl_2()
-                            .pr_1()
+                            .when(self.mode == Mode::Content, |d| {
+                                d.child(
+                                    div()
+                                        .id("project-search-replace-toggle")
+                                        .debug_selector(|| "project-search-replace-toggle".into())
+                                        .role(Role::Button)
+                                        .aria_label("Toggle Replace")
+                                        .tooltip(tip("Toggle Replace"))
+                                        .size(px(24.))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(4.))
+                                        .cursor_pointer()
+                                        .text_color(content(0.5))
+                                        .hover(|s| s.bg(content(0.1)).text_color(content(0.85)))
+                                        .child(icon(
+                                            if self.replace_open {
+                                                "chevron-down"
+                                            } else {
+                                                "chevron-right"
+                                            },
+                                            14.,
+                                        ))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.replace_open = !this.replace_open;
+                                            if this.replace_open {
+                                                window
+                                                    .focus(&this.replacement.focus_handle(cx), cx);
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                            })
                             .child(
                                 div()
                                     .min_w_0()
                                     .flex_1()
-                                    .py(px(6.))
-                                    .child(self.query.clone()),
-                            )
-                            .children(toggles),
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(content(0.1))
+                                    .bg(content(0.05))
+                                    .pl_2()
+                                    .pr_1()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .py(px(6.))
+                                            .child(self.query.clone()),
+                                    )
+                                    .children(toggles),
+                            ),
                     )
+                    .when(self.mode == Mode::Content && self.replace_open, |d| {
+                        let can_replace = typed && !self.replacing;
+                        d.child(
+                            div()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .pl(px(28.))
+                                .child(
+                                    div()
+                                        .id("project-search-replace")
+                                        .debug_selector(|| "project-search-replace".into())
+                                        .min_w_0()
+                                        .flex_1()
+                                        .flex()
+                                        .items_center()
+                                        .rounded(px(6.))
+                                        .border_1()
+                                        .border_color(content(0.1))
+                                        .bg(content(0.05))
+                                        .px_2()
+                                        .py(px(6.))
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .child(self.replacement.clone()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("project-search-replace-all")
+                                        .debug_selector(|| "project-search-replace-all".into())
+                                        .role(Role::Button)
+                                        .aria_label("Replace All")
+                                        .tooltip(tip("Replace All"))
+                                        .size(px(28.))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(6.))
+                                        .text_color(content(if can_replace { 0.7 } else { 0.25 }))
+                                        .when(can_replace, |d| {
+                                            d.cursor_pointer()
+                                                .hover(|s| {
+                                                    s.bg(content(0.1)).text_color(content(1.))
+                                                })
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.request_replace_all(window, cx);
+                                                }))
+                                        })
+                                        .child(icon("replace-all", 14.)),
+                                ),
+                        )
+                    })
                     .when(self.mode == Mode::Content, |d| {
                         d.child(Self::filter(self.include.clone()))
                             .child(Self::filter(self.exclude.clone()))
@@ -991,10 +1456,29 @@ impl Render for ProjectSearch {
                     } else {
                         content(0.45)
                     })
-                    .when(self.loading, |d| {
+                    .when(busy, |d| {
                         d.child(spinner("project-search-spinner", "loader", 12.))
                     })
-                    .child(div().min_w_0().flex_1().child(status)),
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1()
+                            .child(status)
+                            .when_some(skipped_note, |d, (label, details)| {
+                                d.child("·").child(
+                                    div()
+                                        .id("project-search-skipped")
+                                        .debug_selector(|| "project-search-skipped".into())
+                                        .text_color(content(0.65))
+                                        .tooltip(tip(details))
+                                        .child(label),
+                                )
+                            }),
+                    ),
             )
             .child(
                 div()
@@ -1360,5 +1844,320 @@ mod tests {
             cx.update(|cx| search.read(cx).roots.clone()),
             std::slice::from_ref(&a)
         );
+    }
+
+    fn settle_search(
+        cx: &mut TestAppContext,
+        search: &Entity<ProjectSearch>,
+        done: &dyn Fn(&ProjectSearch) -> bool,
+    ) {
+        for _ in 0..300 {
+            cx.executor().advance_clock(Duration::from_millis(250));
+            cx.run_until_parked();
+            if cx.update(|cx| done(search.read(cx))) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the search or replace never finished");
+    }
+
+    #[gpui::test]
+    fn replace_all_prompts_rewrites_files_and_refreshes_results_to_empty(cx: &mut TestAppContext) {
+        cx.update(input::bind);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("application/api")).unwrap();
+        std::fs::write(
+            root.join("application/api/users.py"),
+            "call('company_identity_management/create_user')\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("routes.json"),
+            "\"company_identity_management/create_user\"\n\"company_identity_management/create_user\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("notes.txt"),
+            "company_identity_management/create_user\n",
+        )
+        .unwrap();
+
+        let cwd = root.to_string_lossy().into_owned();
+        let window = cx.update(|cx| {
+            let bounds = gpui::Bounds::new(point(px(0.), px(0.)), gpui::size(px(320.), px(900.)));
+            cx.open_window(
+                gpui::WindowOptions {
+                    window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                |_, cx| cx.new(|cx| ProjectSearch::new(cwd.clone(), true, cx)),
+            )
+            .unwrap()
+        });
+        let search = window.root(cx).unwrap();
+        window
+            .update(cx, |s, w, cx| {
+                s.open_replace(w, cx);
+                s.set_query("company_identity_management/create_user".into(), cx);
+                s.replacement.update(cx, |i, cx| {
+                    i.set_text("company_identity_management/add_user".into(), cx)
+                });
+                s.include
+                    .update(cx, |i, cx| i.set_text("application/api, *.json".into(), cx));
+            })
+            .unwrap();
+        settle_search(cx, &search, &|s| !s.loading && s.count == 3);
+        cx.update(|cx| {
+            let s = search.read(cx);
+            assert_eq!(s.groups.len(), 2);
+            assert_eq!(s.count, 3);
+        });
+
+        // Cancelling the prompt leaves files untouched.
+        window
+            .update(cx, |s, w, cx| s.request_replace_all(w, cx))
+            .unwrap();
+        for _ in 0..100 {
+            cx.run_until_parked();
+            if cx.has_pending_prompt() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(cx.has_pending_prompt());
+        assert_eq!(
+            cx.pending_prompt().unwrap().0,
+            "Replace 3 matches in 2 files?"
+        );
+        cx.simulate_prompt_answer("Cancel");
+        settle_search(cx, &search, &|s| !s.replacing);
+        assert!(
+            std::fs::read_to_string(root.join("application/api/users.py"))
+                .unwrap()
+                .contains("create_user")
+        );
+
+        // Confirming rewrites both files and refreshes results to empty.
+        window
+            .update(cx, |s, w, cx| s.request_replace_all(w, cx))
+            .unwrap();
+        for _ in 0..100 {
+            cx.run_until_parked();
+            if cx.has_pending_prompt() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Replace");
+        settle_search(cx, &search, &|s| {
+            !s.replacing && !s.loading && s.replace_report.is_some() && s.count == 0
+        });
+        assert_eq!(
+            std::fs::read_to_string(root.join("application/api/users.py")).unwrap(),
+            "call('company_identity_management/add_user')\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("routes.json")).unwrap(),
+            "\"company_identity_management/add_user\"\n\"company_identity_management/add_user\"\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("notes.txt")).unwrap(),
+            "company_identity_management/create_user\n",
+            "file outside include filter stays unchanged"
+        );
+        cx.update(|cx| {
+            let s = search.read(cx);
+            assert!(s.groups.is_empty());
+            let report = s.replace_report.as_ref().unwrap();
+            assert_eq!((report.matches, report.files), (3, 2));
+            assert!(report.skipped.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn per_line_replace_changes_only_that_line_and_skips_unsaved_files(cx: &mut TestAppContext) {
+        cx.update(input::bind);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("lines.txt");
+        let dirty = root.join("dirty.txt");
+        std::fs::write(&file, "needle one\nneedle two\nneedle three\n").unwrap();
+        std::fs::write(&dirty, "needle draft\n").unwrap();
+
+        let cwd = root.to_string_lossy().into_owned();
+        let dirty_path = dirty.to_string_lossy().into_owned();
+        let skip_path = dirty_path.clone();
+        let window = cx.update(|cx| {
+            let bounds = gpui::Bounds::new(point(px(0.), px(0.)), gpui::size(px(320.), px(900.)));
+            cx.open_window(
+                gpui::WindowOptions {
+                    window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                |_, cx| {
+                    cx.new(|cx| {
+                        ProjectSearch::new(cwd.clone(), true, cx).with_unsaved_paths(Some(Rc::new(
+                            move |_| HashSet::from([skip_path.clone()]),
+                        )))
+                    })
+                },
+            )
+            .unwrap()
+        });
+        let search = window.root(cx).unwrap();
+        window
+            .update(cx, |s, w, cx| {
+                s.open_replace(w, cx);
+                s.set_query("needle".into(), cx);
+                s.replacement
+                    .update(cx, |i, cx| i.set_text("replaced".into(), cx));
+            })
+            .unwrap();
+        settle_search(cx, &search, &|s| !s.loading && s.count == 4);
+
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        // Hover the second line of lines.txt (group 1, index 1; groups are
+        // sorted alphabetically: dirty.txt is 0, lines.txt is 1) so its
+        // hover-only Replace button appears, then click it.
+        let line_row = visual
+            .debug_bounds("project-search-match-1-1")
+            .expect("second match row");
+        visual.simulate_mouse_move(line_row.center(), None, gpui::Modifiers::default());
+        visual.run_until_parked();
+        let line_btn = visual
+            .debug_bounds("project-search-replace-line-1-1")
+            .expect("per-line replace button");
+        visual.simulate_click(line_btn.center(), gpui::Modifiers::default());
+        assert!(
+            !visual.has_pending_prompt(),
+            "per-line replace does not prompt"
+        );
+        for _ in 0..300 {
+            visual.executor().advance_clock(Duration::from_millis(250));
+            visual.run_until_parked();
+            if visual.update(|_, cx| {
+                let s = search.read(cx);
+                !s.replacing && !s.loading && s.count == 3
+            }) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "needle one\nreplaced two\nneedle three\n"
+        );
+        assert_eq!(std::fs::read_to_string(&dirty).unwrap(), "needle draft\n");
+
+        // Hover dirty.txt's group header so its Replace button appears, then click it.
+        visual.run_until_parked();
+        let group_box = visual
+            .debug_bounds("project-search-group-0")
+            .expect("dirty file group");
+        let header_point = point(group_box.center().x, group_box.top() + px(14.));
+        visual.simulate_mouse_move(header_point, None, gpui::Modifiers::default());
+        visual.run_until_parked();
+        let file_btn = visual
+            .debug_bounds("project-search-replace-file-0")
+            .expect("per-file replace button");
+        visual.simulate_click(file_btn.center(), gpui::Modifiers::default());
+        for _ in 0..300 {
+            visual.executor().advance_clock(Duration::from_millis(250));
+            visual.run_until_parked();
+            if visual.update(|_, cx| {
+                let s = search.read(cx);
+                !s.replacing
+                    && !s.loading
+                    && s.replace_report
+                        .as_ref()
+                        .is_some_and(|r| r.skipped.len() == 1)
+            }) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(std::fs::read_to_string(&dirty).unwrap(), "needle draft\n");
+        visual.update(|_, cx| {
+            let report = search.read(cx).replace_report.as_ref().unwrap();
+            assert_eq!((report.matches, report.files), (0, 0));
+            assert_eq!(report.skipped[0].path, dirty_path);
+            assert_eq!(report.skipped[0].reason, project::SkipReason::UnsavedEdits);
+        });
+    }
+
+    #[gpui::test]
+    fn replace_row_is_hidden_in_files_tab_and_open_replace_focuses_the_right_field(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(input::bind);
+        let window = cx.update(|cx| {
+            let bounds = gpui::Bounds::new(point(px(0.), px(0.)), gpui::size(px(320.), px(900.)));
+            cx.open_window(
+                gpui::WindowOptions {
+                    window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                |_, cx| cx.new(|cx| ProjectSearch::new("/p".into(), true, cx)),
+            )
+            .unwrap()
+        });
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("project-search-replace").is_none());
+        assert!(
+            visual
+                .debug_bounds("project-search-replace-toggle")
+                .is_none()
+        );
+
+        // open_replace with empty query switches to Content, shows Replace, focuses Search.
+        window
+            .update(visual, |s, w, cx| {
+                s.open_replace(w, cx);
+                assert_eq!(s.mode, Mode::Content);
+                assert!(s.replace_open);
+                assert!(s.query.focus_handle(cx).is_focused(w));
+            })
+            .unwrap();
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("project-search-replace").is_some());
+        assert!(visual.debug_bounds("project-search-replace-all").is_some());
+        assert!(
+            visual
+                .debug_bounds("project-search-replace-toggle")
+                .is_some()
+        );
+
+        // open_replace when Search already has text focuses Replace.
+        window
+            .update(visual, |s, w, cx| {
+                s.set_query("needle".into(), cx);
+                s.open_replace(w, cx);
+                assert!(s.replacement.focus_handle(cx).is_focused(w));
+            })
+            .unwrap();
+
+        // Switching to Files hides the Replace row; switching back keeps it open.
+        window
+            .update(visual, |s, _, cx| s.set_mode(Mode::Files, cx))
+            .unwrap();
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("project-search-replace").is_none());
+        assert!(visual.debug_bounds("project-search-replace-all").is_none());
+        assert!(
+            visual
+                .debug_bounds("project-search-replace-toggle")
+                .is_none()
+        );
+
+        window
+            .update(visual, |s, _, cx| s.set_mode(Mode::Content, cx))
+            .unwrap();
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("project-search-replace").is_some());
     }
 }
