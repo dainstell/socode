@@ -2310,16 +2310,7 @@ impl Shell {
         });
         let explorer = panel.read(cx).explorer.clone();
         let database_dir = self.database_dir.clone();
-        let weak_shell = cx.entity().downgrade();
-        explorer.update(cx, |explorer, _| {
-            explorer.database_dir = database_dir;
-            explorer.unsaved_paths = Some(std::rc::Rc::new(move |cx| {
-                weak_shell
-                    .upgrade()
-                    .map(|shell| shell.read(cx).unsaved_paths(cx))
-                    .unwrap_or_default()
-            }));
-        });
+        explorer.update(cx, |explorer, _| explorer.database_dir = database_dir);
         let follow = cx.entity().downgrade();
         cx.defer(move |cx| {
             // The panel is in place by then; the file already in front is
@@ -2549,44 +2540,12 @@ impl Shell {
             .values()
             .any(|pane| pane.read(cx).unsaved_files(cx))
     }
+    #[allow(dead_code)]
     fn unsaved_paths(&self, cx: &App) -> HashSet<String> {
         self.reviews
             .values()
             .flat_map(|pane| pane.read(cx).unsaved_paths(cx))
             .collect()
-    }
-    fn open_explorer_search(&mut self, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings.is_some() {
-            return;
-        }
-        self.close_app_search(window, cx);
-        self.ensure_right_panel(window, cx);
-        if self.workspace.classic_layout && !self.project_rail_tree_on() {
-            self.select_classic_sidebar_tab(classic_sidebar::ClassicSidebarTab::Files, window, cx);
-            let explorer = self.right_panel.as_ref().unwrap().read(cx).explorer.clone();
-            explorer.update(cx, |explorer, cx| {
-                if replace {
-                    explorer.open_replace(window, cx);
-                } else {
-                    explorer.open_search(window, cx);
-                }
-            });
-            return;
-        }
-        self.set_right_panel_open(true, window, cx);
-        if let Some(panel) = &self.right_panel {
-            let explorer = panel.read(cx).explorer.clone();
-            panel.update(cx, |panel, cx| {
-                panel.select(crate::right_panel::RightTab::Files, cx)
-            });
-            explorer.update(cx, |explorer, cx| {
-                if replace {
-                    explorer.open_replace(window, cx);
-                } else {
-                    explorer.open_search(window, cx);
-                }
-            });
-        }
     }
     /// Steps the interface scale one notch up or down, or resets it with 0.
     fn step_ui_scale(&mut self, step: i32, cx: &mut Context<Self>) {
@@ -9174,10 +9133,29 @@ impl Render for Shell {
                 }
             }))
             .on_action(cx.listener(|this, _: &SearchFiles, window, cx| {
-                this.open_explorer_search(false, window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &ReplaceInFiles, window, cx| {
-                this.open_explorer_search(true, window, cx);
+                if this.settings.is_some() {
+                    return;
+                }
+                this.close_app_search(window, cx);
+                this.ensure_right_panel(window, cx);
+                if this.workspace.classic_layout && !this.project_rail_tree_on() {
+                    this.select_classic_sidebar_tab(
+                        classic_sidebar::ClassicSidebarTab::Files,
+                        window,
+                        cx,
+                    );
+                    let explorer = this.right_panel.as_ref().unwrap().read(cx).explorer.clone();
+                    explorer.update(cx, |explorer, cx| explorer.open_search(window, cx));
+                    return;
+                }
+                this.set_right_panel_open(true, window, cx);
+                if let Some(panel) = &this.right_panel {
+                    let explorer = panel.read(cx).explorer.clone();
+                    panel.update(cx, |panel, cx| {
+                        panel.select(crate::right_panel::RightTab::Files, cx)
+                    });
+                    explorer.update(cx, |explorer, cx| explorer.open_search(window, cx));
+                }
             }))
             .on_action(
                 cx.listener(|this, _: &FocusSearch, window, cx| this.focus_search(window, cx)),

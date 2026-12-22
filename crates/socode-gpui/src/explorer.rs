@@ -253,8 +253,6 @@ pub(crate) struct Explorer {
     next_id: u64,
     /// Where the saved data sources are, to offer files to.
     pub(crate) database_dir: PathBuf,
-    /// Paths of open editors with unsaved edits, skipped during Replace in Files.
-    pub(crate) unsaved_paths: Option<crate::project_search::UnsavedPaths>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -387,7 +385,6 @@ impl Explorer {
             typeahead: (String::new(), None),
             next_id: 0,
             database_dir: crate::data_dir().join("db"),
-            unsaved_paths: None,
             _subscriptions: subscriptions,
         }
     }
@@ -492,10 +489,7 @@ impl Explorer {
             search.update(cx, |search, cx| search.focus(window, cx));
             return;
         }
-        let unsaved = self.unsaved_paths.clone();
-        let search = cx.new(|cx| {
-            ProjectSearch::new(self.cwd.clone(), self.enabled, cx).with_unsaved_paths(unsaved)
-        });
+        let search = cx.new(|cx| ProjectSearch::new(self.cwd.clone(), self.enabled, cx));
         self.search_events = Some(cx.subscribe_in(
             &search,
             window,
@@ -512,13 +506,6 @@ impl Explorer {
         search.update(cx, |search, cx| search.focus(window, cx));
         self.search = Some(search);
         cx.notify();
-    }
-    /// Opens the search panel in Content mode with the Replace row shown.
-    pub(crate) fn open_replace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_search(window, cx);
-        if let Some(search) = &self.search {
-            search.update(cx, |search, cx| search.open_replace(window, cx));
-        }
     }
     /// Escape also reaches this from the editor after opening a search result.
     pub(crate) fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
