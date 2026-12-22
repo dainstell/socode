@@ -1107,10 +1107,12 @@ mod tests {
                     "line-history",
                     "open-remote",
                     "copy-remote-link",
+                    "revert-all-changes",
                 ] {
                     assert!(row(&rows, id).1, "{id} is disabled");
                 }
                 assert_eq!(row(&rows, "open-remote").0, "Open on Remote");
+                assert_eq!(row(&rows, "revert-all-changes").0, "Revert All Changes");
             })
             .unwrap();
     }
@@ -1449,5 +1451,304 @@ mod tests {
             copied.as_deref(),
             Some(format!("https://github.com/acme/app/blob/{head}/a.txt#L2-L3").as_str())
         );
+    }
+
+    fn finish_analysis(cx: &mut TestAppContext) {
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(200));
+        cx.run_until_parked();
+    }
+
+    /// Commits a 15-line `a.txt` and returns `(committed, edited_in_3_places)`.
+    fn setup_three_changes(cx: &mut TestAppContext) -> (Setup, String, String) {
+        let s = setup(cx, true);
+        let committed: String = (1..=15).map(|n| format!("l{n}\n")).collect();
+        let edited: String = (1..=15)
+            .map(|n| {
+                if matches!(n, 3 | 9 | 15) {
+                    format!("L{n}\n")
+                } else {
+                    format!("l{n}\n")
+                }
+            })
+            .collect();
+        std::fs::write(&s.path, &committed).unwrap();
+        git(s.dir.path(), &["commit", "-am", "lines"]);
+        s.window
+            .update(cx, |editor, _, cx| {
+                editor.load(true, cx);
+                editor.refresh_git(cx);
+            })
+            .unwrap();
+        finish_analysis(cx);
+        s.window
+            .update(cx, |editor, _, cx| {
+                editor
+                    .input
+                    .update(cx, |input, cx| input.replace_all(edited.clone(), cx));
+            })
+            .unwrap();
+        finish_analysis(cx);
+        s.window
+            .update(cx, |editor, _, cx| {
+                assert_eq!(editor.input.read(cx).editor_analysis().changes.len(), 3);
+            })
+            .unwrap();
+        (s, committed, edited)
+    }
+
+    #[gpui::test]
+    fn revert_all_changes_reverts_every_hunk_regardless_of_change_index_and_selection(
+        cx: &mut TestAppContext,
+    ) {
+        let (s, committed, edited) = setup_three_changes(cx);
+        let first_change_from = "l1\nl2\n".len();
+
+        // First pick with change_index left at 0.
+        s.window
+            .update(cx, |editor, window, cx| {
+                assert_eq!(editor.change_index, 0);
+                assert!(editor.git_menu_pick("revert-all-changes", window, cx));
+            })
+            .unwrap();
+        finish_analysis(cx);
+        s.window
+            .update(cx, |editor, _, cx| {
+                let input = editor.input.read(cx);
+                assert_eq!(input.content.as_ref(), committed);
+                assert_eq!(input.caret(), first_change_from);
+                assert!(input.editor_analysis().changes.is_empty());
+            })
+            .unwrap();
+
+        // Re-apply the three edits, step to the last change and select text:
+        // picking revert-all-changes still reverts every change in the file.
+        s.window
+            .update(cx, |editor, _, cx| {
+                editor
+                    .input
+                    .update(cx, |input, cx| input.replace_all(edited.clone(), cx));
+            })
+            .unwrap();
+        finish_analysis(cx);
+        s.window
+            .update(cx, |editor, window, cx| {
+                assert_eq!(editor.input.read(cx).editor_analysis().changes.len(), 3);
+                editor.step_change(false, cx);
+                editor.step_change(false, cx);
+                assert_eq!(editor.change_index, 2);
+                let last_from = editor.input.read(cx).editor_analysis().changes[2].from;
+                editor.input.update(cx, |input, cx| {
+                    input.select_range(last_from..last_from + 2, cx)
+                });
+                assert!(editor.git_menu_pick("revert-all-changes", window, cx));
+            })
+            .unwrap();
+        finish_analysis(cx);
+        s.window
+            .update(cx, |editor, _, cx| {
+                let input = editor.input.read(cx);
+                assert_eq!(input.content.as_ref(), committed);
+                assert_eq!(input.caret(), first_change_from);
+                assert!(input.editor_analysis().changes.is_empty());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn revert_all_changes_is_one_undo_and_one_redo(cx: &mut TestAppContext) {
+        let (s, committed, edited) = setup_three_changes(cx);
+        s.window
+            .update(cx, |editor, window, cx| {
+                assert!(editor.git_menu_pick("revert-all-changes", window, cx));
+            })
+            .unwrap();
+        finish_analysis(cx);
+        s.window
+            .update(cx, |editor, window, cx| {
+                assert_eq!(editor.input.read(cx).content.as_ref(), committed);
+                window.dispatch_action(Box::new(crate::input::Undo), cx);
+            })
+            .unwrap();
+        finish_analysis(cx);
+        s.window
+            .update(cx, |editor, window, cx| {
+                let input = editor.input.read(cx);
+                assert_eq!(input.content.as_ref(), edited);
+                assert_eq!(input.editor_analysis().changes.len(), 3);
+                window.dispatch_action(Box::new(crate::input::Redo), cx);
+            })
+            .unwrap();
+        finish_analysis(cx);
+        s.window
+            .update(cx, |editor, _, cx| {
+                let input = editor.input.read(cx);
+                assert_eq!(input.content.as_ref(), committed);
+                assert!(input.editor_analysis().changes.is_empty());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn revert_all_changes_is_disabled_without_changes_when_read_only_and_for_untracked_files(
+        cx: &mut TestAppContext,
+    ) {
+        let s = setup(cx, true);
+        finish_analysis(cx);
+        s.window
+            .update(cx, |editor, _, cx| {
+                let rows = rows(editor, cx);
+                assert_eq!(
+                    row(&rows, "revert-all-changes"),
+                    ("Revert All Changes".into(), true, false),
+                    "disabled when there are no changes"
+                );
+                editor.input.update(cx, |input, cx| {
+                    input.replace_all("ONE\ntwo\nthree\n".into(), cx)
+                });
+            })
+            .unwrap();
+        finish_analysis(cx);
+        s.window
+            .update(cx, |editor, _, cx| {
+                assert!(!row(&rows(editor, cx), "revert-all-changes").1);
+                editor
+                    .input
+                    .update(cx, |input, _| input.set_read_only(true));
+                assert!(
+                    row(&rows(editor, cx), "revert-all-changes").1,
+                    "disabled in a read-only editor"
+                );
+                editor
+                    .input
+                    .update(cx, |input, _| input.set_read_only(false));
+                assert!(!row(&rows(editor, cx), "revert-all-changes").1);
+            })
+            .unwrap();
+
+        // An untracked file in the repository has changes against an empty
+        // baseline, yet Revert All Changes stays disabled so it cannot empty it.
+        let new = s.dir.path().join("new.txt");
+        std::fs::write(&new, "first\n").unwrap();
+        let project = s.dir.path().to_string_lossy().into_owned();
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                let git = cx.new(|cx| ProjectGit::new(project, cx));
+                cx.new(|cx| FileEditor::new(new.to_string_lossy().into_owned(), git, cx))
+            })
+            .unwrap()
+        });
+        window
+            .update(cx, |editor, _, cx| editor.set_visible(true, cx))
+            .unwrap();
+        finish_analysis(cx);
+        window
+            .update(cx, |editor, _, cx| {
+                editor.input.update(cx, |input, cx| {
+                    input.replace_all("first\nsecond\n".into(), cx)
+                });
+            })
+            .unwrap();
+        finish_analysis(cx);
+        window
+            .update(cx, |editor, _, cx| {
+                assert!(!editor.input.read(cx).editor_analysis().changes.is_empty());
+                assert!(
+                    row(&rows(editor, cx), "revert-all-changes").1,
+                    "disabled for an untracked file"
+                );
+                editor.revert_all_changes(cx);
+                assert_eq!(editor.input.read(cx).content.as_ref(), "first\nsecond\n");
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn gutter_revert_still_reverts_one_hunk(cx: &mut TestAppContext) {
+        let (s, _, _) = setup_three_changes(cx);
+        s.window
+            .update(cx, |editor, _, cx| {
+                editor
+                    .input
+                    .update(cx, |_, cx| cx.emit(crate::input::CodeAction::Revert(1)));
+            })
+            .unwrap();
+        finish_analysis(cx);
+        s.window
+            .update(cx, |editor, _, cx| {
+                let input = editor.input.read(cx);
+                let expected: String = (1..=15)
+                    .map(|n| {
+                        if matches!(n, 3 | 15) {
+                            format!("L{n}\n")
+                        } else {
+                            format!("l{n}\n")
+                        }
+                    })
+                    .collect();
+                assert_eq!(input.content.as_ref(), expected);
+                assert_eq!(input.editor_analysis().changes.len(), 2);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn revert_all_changes_returns_partly_staged_file_to_index_without_unstaging(
+        cx: &mut TestAppContext,
+    ) {
+        let s = setup(cx, true);
+        let committed: String = (1..=15).map(|n| format!("l{n}\n")).collect();
+        let staged: String = (1..=15)
+            .map(|n| {
+                if n == 3 {
+                    "S3\n".into()
+                } else {
+                    format!("l{n}\n")
+                }
+            })
+            .collect();
+        let unstaged: String = (1..=15)
+            .map(|n| match n {
+                3 => "S3\n".into(),
+                9 => "U9\n".into(),
+                15 => "U15\n".into(),
+                _ => format!("l{n}\n"),
+            })
+            .collect();
+        std::fs::write(&s.path, &committed).unwrap();
+        git(s.dir.path(), &["commit", "-am", "lines"]);
+        std::fs::write(&s.path, &staged).unwrap();
+        git(s.dir.path(), &["add", "a.txt"]);
+        std::fs::write(&s.path, &unstaged).unwrap();
+        s.window
+            .update(cx, |editor, _, cx| {
+                editor.load(true, cx);
+                editor.refresh_git(cx);
+            })
+            .unwrap();
+        finish_analysis(cx);
+        s.window
+            .update(cx, |editor, window, cx| {
+                assert_eq!(editor.git_original.as_deref(), Some(staged.as_str()));
+                assert_eq!(editor.input.read(cx).editor_analysis().changes.len(), 2);
+                assert!(editor.git_menu_pick("revert-all-changes", window, cx));
+            })
+            .unwrap();
+        finish_analysis(cx);
+        s.window
+            .update(cx, |editor, _, cx| {
+                let input = editor.input.read(cx);
+                assert_eq!(input.content.as_ref(), staged);
+                assert!(input.editor_analysis().changes.is_empty());
+            })
+            .unwrap();
+        let index = std::process::Command::new("git")
+            .args(["show", ":a.txt"])
+            .current_dir(s.dir.path())
+            .output()
+            .unwrap();
+        assert!(index.status.success());
+        assert_eq!(String::from_utf8_lossy(&index.stdout), staged);
     }
 }
