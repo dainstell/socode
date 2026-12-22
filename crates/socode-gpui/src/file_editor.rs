@@ -50,7 +50,7 @@ actions!(
         Format,
         PreviousChange,
         NextChange,
-        RevertChange,
+        RevertAllChanges,
         NavigateBack,
         NavigateForward,
         RunFile,
@@ -1276,8 +1276,37 @@ impl FileEditor {
             .update(cx, |i, cx| i.select_range(from..from, cx));
         cx.notify();
     }
-    fn revert_change(&mut self, cx: &mut Context<Self>) {
-        self.apply_change(false, cx);
+    fn revert_all_changes(&mut self, cx: &mut Context<Self>) {
+        if !self.git_state(cx).tracked {
+            return;
+        }
+        let Some(original) = self.git_original.clone() else {
+            return;
+        };
+        let (source_len, first_change) = {
+            let input = self.input.read(cx);
+            if input.is_composing()
+                || input.editing_caps().read_only
+                || input.content.as_ref() == original
+            {
+                return;
+            }
+            let Some(first) = input.editor_analysis().changes.first() else {
+                return;
+            };
+            (input.content.len(), first.from)
+        };
+        let mut cursor = first_change.min(original.len());
+        while !original.is_char_boundary(cursor) {
+            cursor -= 1;
+        }
+        self.change_index = 0;
+        self.input.update(cx, |input, cx| {
+            input.replace_bytes(0..source_len, &original, cursor, cx);
+            let row = input.cursor_location().0.saturating_sub(1);
+            input.reveal_row(row, cx);
+        });
+        cx.notify();
     }
     fn open_go_to_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.document.is_none() {
@@ -1574,7 +1603,7 @@ impl gpui::Render for FileEditor {
             }))
             .on_action(cx.listener(|this, _: &PreviousChange, _, cx| this.step_change(true, cx)))
             .on_action(cx.listener(|this, _: &NextChange, _, cx| this.step_change(false, cx)))
-            .on_action(cx.listener(|this, _: &RevertChange, _, cx| this.revert_change(cx)))
+            .on_action(cx.listener(|this, _: &RevertAllChanges, _, cx| this.revert_all_changes(cx)))
             .on_action(cx.listener(|this, _: &FindNext, _, cx| this.step_match(false, cx)))
             .on_action(cx.listener(|this, _: &FindPrevious, _, cx| this.step_match(true, cx)))
             .on_action(cx.listener(|this, _: &DismissSearch, w, cx| this.dismiss_search(w, cx)))

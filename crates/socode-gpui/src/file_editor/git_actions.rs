@@ -3,7 +3,7 @@
 //! comparing the editor's text with the clipboard.
 use super::{
     CompareWithClipboard, FileEditor, FileEvent, NextChange, OpenOnRemote, PreviousChange,
-    RevertChange, ShowLineHistory, ToggleBlame,
+    RevertAllChanges, ShowLineHistory, ToggleBlame,
 };
 use crate::{
     code_editor::{
@@ -44,11 +44,11 @@ fn keys(mac: &'static str, other: &'static str) -> &'static str {
 
 /// What the Git rows can do with this file, from what is on disk and the
 /// project's last status read, without running git.
-struct GitState {
-    repo: bool,
+pub(super) struct GitState {
+    pub(super) repo: bool,
     /// Committed: not untracked or only added.
-    tracked: bool,
-    remote: Option<RemoteWeb>,
+    pub(super) tracked: bool,
+    pub(super) remote: Option<RemoteWeb>,
 }
 
 /// What the annotation column shows of a commit, IntelliJ's View options.
@@ -634,7 +634,7 @@ pub(super) fn watch_blame(cx: &mut Context<FileEditor>) -> Subscription {
 }
 
 impl FileEditor {
-    fn git_state(&self, cx: &App) -> GitState {
+    pub(super) fn git_state(&self, cx: &App) -> GitState {
         let Some(repo) = scm::local_repo(Path::new(&self.path)) else {
             return GitState {
                 repo: false,
@@ -716,7 +716,8 @@ impl FileEditor {
             MenuAction::new("next-change", "Next Change")
                 .shortcut(keys("⌃⌥⇧↓", "Ctrl+Alt+Shift+Down"))
                 .disabled(!changes),
-            MenuAction::new("revert-change", "Revert Change").disabled(!changes || !writable),
+            MenuAction::new("revert-all-changes", "Revert All Changes")
+                .disabled(!changes || !writable || self.git_original.is_none() || !committed),
         ]);
         items
     }
@@ -747,7 +748,7 @@ impl FileEditor {
             "open-remote" => Box::new(OpenOnRemote),
             "previous-change" => Box::new(PreviousChange),
             "next-change" => Box::new(NextChange),
-            "revert-change" => Box::new(RevertChange),
+            "revert-all-changes" => Box::new(RevertAllChanges),
             _ => return false,
         };
         window.focus(&self.input.focus_handle(cx), cx);
