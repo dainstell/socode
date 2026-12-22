@@ -52,6 +52,9 @@ pub(crate) struct Options {
     /// Height the popover wants before it is worth flipping to the other side.
     pub min_height: Option<f32>,
     pub max_height: Option<f32>,
+    /// When neither vertical side can hold the popover, slide it to keep the
+    /// whole card inside the viewport instead of pinning its edge to the anchor.
+    pub slide: bool,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -63,6 +66,7 @@ impl Default for Options {
             width: None,
             min_height: None,
             max_height: None,
+            slide: false,
         }
     }
 }
@@ -148,11 +152,25 @@ pub(crate) fn place(
             o.padding,
             vw - width - o.padding,
         );
+        let viewport_max = (vh - o.padding * 2.).max(0.);
+        if o.slide && room < needed && flipped < needed {
+            let capped = max.min(viewport_max);
+            let height = wanted.min(capped);
+            let top = clamp(vh - o.padding - height, o.padding, vh - o.padding - height);
+            return Placement {
+                side,
+                left,
+                top: Some(top),
+                bottom: None,
+                width,
+                max_height: capped.min((vh - top - o.padding).max(0.)),
+            };
+        }
         // A minimum height can outgrow the room beside the anchor, but never
         // the viewport: past that the overflow would be unreachable.
         let available = room_on(side, &anchor, viewport, o.gap, o.padding)
             .max(o.min_height.unwrap_or(0.))
-            .min((vh - o.padding * 2.).max(0.));
+            .min(viewport_max);
         let max_height = max.min(available);
         if side == Side::Bottom {
             let top = (anchor.bottom + o.gap).min(vh - o.padding - max_height);
@@ -333,10 +351,14 @@ pub(crate) struct Popover {
     children: Vec<AnyElement>,
 }
 pub(crate) fn popover(id: impl Into<ElementId>, anchor: Anchor) -> Popover {
+    let slide = matches!(anchor, Anchor::Point(_));
     Popover {
         id: id.into(),
         anchor,
-        options: Options::default(),
+        options: Options {
+            slide,
+            ..Options::default()
+        },
         padding: 0.,
         priority: 40,
         track: Vec::new(),
@@ -475,7 +497,7 @@ impl Popover {
         } else {
             tint()
         };
-        let viewport = f32::from(viewport_height) - self.options.padding * 2.;
+        let viewport = (f32::from(viewport_height) - self.options.padding * 2.).max(0.);
         let max_height = self
             .options
             .max_height
