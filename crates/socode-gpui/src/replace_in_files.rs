@@ -54,19 +54,17 @@ pub(crate) enum Scope {
 
 pub(crate) enum Event {
     Close,
-    OpenFile { cwd: String, matched: SearchMatch },
+    OpenFile { matched: SearchMatch },
     OpenInFindWindow(String),
 }
 
 struct ResultRow {
-    cwd: String,
     project: Option<String>,
     source: SearchMatch,
     highlight: Option<Range<usize>>,
 }
 
 struct FilePreview {
-    path: String,
     file_name: String,
     folder: String,
     line: u32,
@@ -229,6 +227,21 @@ impl ReplaceInFilesDialog {
         self.file.as_deref()
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_query(&mut self, text: String, cx: &mut Context<Self>) {
+        self.query.update(cx, |input, cx| input.set_text(text, cx));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_loading(&self) -> bool {
+        self.loading
+    }
+
+    #[cfg(test)]
+    pub(crate) fn result_paths(&self) -> Vec<String> {
+        self.results.iter().map(|r| r.source.path.clone()).collect()
+    }
+
     fn is_composing(&self, cx: &App) -> bool {
         [&self.query, &self.replacement, &self.include, &self.exclude]
             .into_iter()
@@ -365,7 +378,6 @@ impl ReplaceInFilesDialog {
                 for (source, highlight) in result.matches.into_iter().zip(ranges) {
                     files.insert(source.path.clone());
                     rows.push(ResultRow {
-                        cwd: cwd.clone(),
                         project: None,
                         source,
                         highlight,
@@ -402,7 +414,6 @@ impl ReplaceInFilesDialog {
                 for (source, highlight) in result.matches.into_iter().zip(ranges) {
                     files.insert(source.path.clone());
                     rows.push(ResultRow {
-                        cwd: root.clone(),
                         project: project.clone(),
                         source,
                         highlight,
@@ -476,7 +487,6 @@ impl ReplaceInFilesDialog {
     fn open_selected(&self, cx: &mut Context<Self>) {
         if let Some(row) = self.results.get(self.selected) {
             cx.emit(Event::OpenFile {
-                cwd: row.cwd.clone(),
                 matched: row.source.clone(),
             });
         }
@@ -917,7 +927,6 @@ fn read_preview(
         .map(|(dir, _)| dir.to_owned())
         .unwrap_or_default();
     let fail = |error: &str| FilePreview {
-        path: path.to_owned(),
         file_name: file_name.clone(),
         folder: folder.clone(),
         line,
@@ -965,7 +974,6 @@ fn read_preview(
         })
         .collect();
     FilePreview {
-        path: path.to_owned(),
         file_name,
         folder,
         line,
@@ -1050,7 +1058,7 @@ impl Render for ReplaceInFilesDialog {
                 div()
                     .id(("replace-in-files-result", index))
                     .debug_selector(move || format!("replace-in-files-result-{index}"))
-                    .role(Role::Option)
+                    .role(Role::Button)
                     .aria_selected(active)
                     .w_full()
                     .h(px(26.))

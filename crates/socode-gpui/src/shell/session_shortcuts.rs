@@ -13,6 +13,7 @@ impl Shell {
             || self.app_search.is_some()
             || self.palette.is_some()
             || self.everywhere.is_some()
+            || self.replace_in_files.is_some()
             || self.image_lightbox.is_some()
             || self.menu.is_some()
             || self.renaming.is_some()

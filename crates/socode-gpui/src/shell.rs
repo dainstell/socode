@@ -723,12 +723,22 @@ struct SessionPreview {
     surface: AnchorSlot,
 }
 
+struct ReplaceOpen {
+    view: Entity<crate::replace_in_files::ReplaceInFilesDialog>,
+    restore: Option<FocusHandle>,
+    _events: Subscription,
+}
+
 pub(crate) struct Shell {
     monos: Option<Entity<crate::monos::Monos>>,
     /// Search Everywhere (⇧⇧, ⌘K).
     everywhere: Option<everywhere::EverywhereOpen>,
     /// Its query and tab when it last closed.
     saved_everywhere: Option<(String, crate::everywhere::Tab)>,
+    /// Replace in Files modal (⌘⇧R).
+    replace_in_files: Option<ReplaceOpen>,
+    /// Its last query when it closed.
+    saved_replace_query: String,
     /// The command palette (⌘P).
     palette: Option<everywhere::PaletteOpen>,
     /// The recent tabs list held open by ctrl-tab.
@@ -1234,6 +1244,8 @@ impl Shell {
             monos: None,
             everywhere: None,
             saved_everywhere: None,
+            replace_in_files: None,
+            saved_replace_query: String::new(),
             palette: None,
             tab_switcher: None,
             native_shortcut: false,
@@ -2540,12 +2552,138 @@ impl Shell {
             .values()
             .any(|pane| pane.read(cx).unsaved_files(cx))
     }
-    #[allow(dead_code)]
     fn unsaved_paths(&self, cx: &App) -> HashSet<String> {
         self.reviews
             .values()
             .flat_map(|pane| pane.read(cx).unsaved_paths(cx))
             .collect()
+    }
+    fn focused_editor_path(&self, window: &Window, cx: &App) -> Option<String> {
+        for pane in self.reviews.values() {
+            let pane = pane.read(cx);
+            if let Some(editor) = pane.active_editor() {
+                let editor = editor.read(cx);
+                if editor.focus_handle(cx).contains_focused(window, cx)
+                    || editor.input.focus_handle(cx).contains_focused(window, cx)
+                {
+                    return Some(editor.path.clone());
+                }
+            }
+        }
+        None
+    }
+    fn open_replace_in_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.is_some() {
+            return;
+        }
+        if let Some(open) = &self.replace_in_files {
+            let view = open.view.clone();
+            view.update(cx, |view, cx| view.focus(window, cx));
+            return;
+        }
+        let file = self.focused_editor_path(window, cx);
+        let restore = window.focused(cx);
+        if self.everywhere.is_some() {
+            self.close_everywhere(window, cx);
+        }
+        if self.palette.is_some() {
+            self.close_palette(window, cx);
+        }
+        self.close_menu(cx);
+        self.close_preview(cx);
+        if self.app_search.as_ref().is_some_and(|s| s.panel) {
+            self.close_app_search(window, cx);
+        }
+        let cwd = self.git.read(cx).project().to_owned();
+        let initial_query = self.saved_replace_query.clone();
+        let unsaved = self.unsaved_paths(cx);
+        let view = cx.new(|cx| {
+            crate::replace_in_files::ReplaceInFilesDialog::new(
+                cwd,
+                file,
+                initial_query,
+                unsaved,
+                cx,
+            )
+        });
+        let events = cx.subscribe_in(
+            &view,
+            window,
+            |this, _, event: &crate::replace_in_files::Event, window, cx| {
+                use crate::replace_in_files::Event as E;
+                match event {
+                    E::Close => this.close_replace_in_files(window, cx),
+                    E::OpenFile { matched, .. } => {
+                        let matched = matched.clone();
+                        this.close_replace_in_files(window, cx);
+                        let cwd = this.switch_to_file_project(&matched.path, window, cx);
+                        this.open_file_at(
+                            cwd,
+                            matched.path,
+                            Some((matched.line as usize, matched.column as usize)),
+                            window,
+                            cx,
+                        );
+                    }
+                    E::OpenInFindWindow(query) => {
+                        let query = query.clone();
+                        this.close_replace_in_files(window, cx);
+                        this.find_in_panel(query, window, cx);
+                    }
+                }
+            },
+        );
+        view.update(cx, |view, cx| view.focus(window, cx));
+        self.replace_in_files = Some(ReplaceOpen {
+            view,
+            restore,
+            _events: events,
+        });
+        cx.notify();
+    }
+    fn close_replace_in_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(open) = self.replace_in_files.take() {
+            self.saved_replace_query = open.view.read(cx).draft_query(cx);
+            if let Some(restore) = open.restore {
+                window.focus(&restore, cx);
+            } else {
+                self.focus_active(window, cx);
+            }
+        }
+        cx.notify();
+    }
+    fn replace_in_files_modal(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let open = self.replace_in_files.as_ref()?;
+        let viewport = window.viewport_size();
+        let width = crate::replace_in_files::modal_width(viewport.width.as_f32());
+        let anchor = Anchor::Point(gpui::point(
+            px((viewport.width.as_f32() - width) / 2.),
+            px((viewport.height.as_f32() * 0.08).clamp(24., 72.)),
+        ));
+        let weak = cx.weak_entity();
+        Some(
+            div()
+                .absolute()
+                .size_full()
+                .child(crate::modal::scrim("replace-in-files-scrim"))
+                .child(
+                    popover("replace-in-files-popover", anchor)
+                        .modal_surface(self.workspace.boxy_layout())
+                        .width(width)
+                        .gap(0.)
+                        .priority(80)
+                        .on_dismiss(move |window, cx| {
+                            let _ =
+                                weak.update(cx, |this, cx| this.close_replace_in_files(window, cx));
+                        })
+                        .child(open.view.clone()),
+                )
+                .into_any_element(),
+        )
     }
     /// Steps the interface scale one notch up or down, or resets it with 0.
     fn step_ui_scale(&mut self, step: i32, cx: &mut Context<Self>) {
@@ -9049,6 +9187,10 @@ impl Render for Shell {
                     this.close_everywhere(window, cx);
                     return;
                 }
+                if this.replace_in_files.is_some() {
+                    this.close_replace_in_files(window, cx);
+                    return;
+                }
                 if this.app_search.is_some() {
                     this.close_app_search(window, cx);
                     return;
@@ -9131,6 +9273,9 @@ impl Render for Shell {
                 } else {
                     this.toggle_right_panel(window, cx)
                 }
+            }))
+            .on_action(cx.listener(|this, _: &ReplaceInFiles, window, cx| {
+                this.open_replace_in_files(window, cx);
             }))
             .on_action(cx.listener(|this, _: &SearchFiles, window, cx| {
                 if this.settings.is_some() {
@@ -9286,6 +9431,7 @@ impl Render for Shell {
             // The onboarding floats over the app it sets up.
             .children(self.onboarding_modal(window))
             .children(self.everywhere_modal(window, cx))
+            .children(self.replace_in_files_modal(window, cx))
             .children(self.palette_modal(window, cx))
             .children(self.tab_switcher_layer(cx))
             .children(self.browser_history_modal(window, cx))
