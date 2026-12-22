@@ -491,6 +491,91 @@ fn walk_search(
     Ok(SearchResult { matches, truncated })
 }
 
+/// Searches a single file on disk using the same matcher, binary check and
+/// preview clipping as [`search_project`], without walking the project.
+pub fn search_file(
+    root: &Path,
+    path: &Path,
+    options: &SearchOptions,
+    cancel: &AtomicBool,
+) -> Result<SearchResult, String> {
+    let query = options.query.trim();
+    if query.is_empty() || cancel.load(Ordering::Acquire) {
+        return Ok(SearchResult {
+            matches: Vec::new(),
+            truncated: false,
+        });
+    }
+    let matcher = build_matcher(options, query)?;
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return Ok(SearchResult {
+            matches: Vec::new(),
+            truncated: false,
+        });
+    };
+    if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES {
+        return Ok(SearchResult {
+            matches: Vec::new(),
+            truncated: false,
+        });
+    }
+    let Some(file_cache::Contents::Text(text)) = file_cache::read(path, &metadata) else {
+        return Ok(SearchResult {
+            matches: Vec::new(),
+            truncated: false,
+        });
+    };
+    let expanded = crate::scm::expand_home(root);
+    let relative = path
+        .strip_prefix(&expanded)
+        .or_else(|_| path.strip_prefix(root))
+        .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| crate::scm::path_to_js(path))
+        });
+    let mut searcher = SearcherBuilder::new()
+        .binary_detection(BinaryDetection::none())
+        .line_number(true)
+        .build();
+    let mut lines: Vec<(u32, u32, String)> = Vec::new();
+    let mut truncated = false;
+    let sink = Lossy(|number, line: &str| {
+        if lines.len() >= MAX_MATCHES {
+            truncated = true;
+            return Ok(false);
+        }
+        let line = line.trim_end_matches(['\n', '\r']);
+        let column = matcher
+            .find(line.as_bytes())
+            .ok()
+            .flatten()
+            .and_then(|found| line.get(..found.start()))
+            .map_or(1, |before| before.chars().count() as u32 + 1);
+        lines.push((number as u32, column, clip_preview(line, column)));
+        Ok(!cancel.load(Ordering::Relaxed))
+    });
+    if searcher.search_slice(&matcher, &text, sink).is_err() || cancel.load(Ordering::Acquire) {
+        return Ok(SearchResult {
+            matches: Vec::new(),
+            truncated: false,
+        });
+    }
+    let shown = crate::scm::path_to_js(path);
+    let matches = lines
+        .into_iter()
+        .map(|(line, column, preview)| SearchMatch {
+            path: shown.clone(),
+            relative: relative.clone(),
+            line,
+            column,
+            preview,
+        })
+        .collect();
+    Ok(SearchResult { matches, truncated })
+}
+
 /// Counts every replacement that [`replace_in_projects`] would perform,
 /// without writing any file.
 pub fn count_replacements(
@@ -1666,5 +1751,44 @@ mod tests {
             "hit one\nhit two hit\nhit three\n"
         );
         assert_eq!(std::fs::read_to_string(&second).unwrap(), "needle other\n");
+    }
+
+    #[test]
+    fn search_file_searches_only_the_given_path_with_shared_matcher() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let target = root.join("src/target.rs");
+        let sibling = root.join("src/other.rs");
+        let binary = root.join("bin.dat");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(&target, "Foo bar_foo\n(FOO) line two\n").unwrap();
+        std::fs::write(&sibling, "foo in another file\n").unwrap();
+        std::fs::write(&binary, b"\0foo\n").unwrap();
+
+        let mut opts = root_options(root, "foo");
+        opts.whole_word = true;
+        let cancel = AtomicBool::new(false);
+        let found = search_file(root, &target, &opts, &cancel).unwrap();
+        assert!(!found.truncated);
+        assert_eq!(found.matches.len(), 2);
+        assert_eq!(found.matches[0].relative, "src/target.rs");
+        assert_eq!((found.matches[0].line, found.matches[0].column), (1, 1));
+        assert_eq!((found.matches[1].line, found.matches[1].column), (2, 2));
+
+        // Case-sensitive matches only exact case.
+        opts.case_sensitive = true;
+        let found = search_file(root, &target, &opts, &cancel).unwrap();
+        assert!(found.matches.is_empty());
+
+        // Binary file returns no matches.
+        let found = search_file(root, &binary, &root_options(root, "foo"), &cancel).unwrap();
+        assert!(found.matches.is_empty());
+
+        // Stops at MAX_MATCHES with truncated set.
+        let big = root.join("many.txt");
+        std::fs::write(&big, "needle\n".repeat(600)).unwrap();
+        let limited = search_file(root, &big, &root_options(root, "needle"), &cancel).unwrap();
+        assert_eq!(limited.matches.len(), MAX_MATCHES);
+        assert!(limited.truncated);
     }
 }

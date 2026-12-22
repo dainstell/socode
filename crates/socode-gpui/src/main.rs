@@ -120,6 +120,7 @@ mod questions;
 mod quick_composer;
 mod redis_view;
 mod reflow_motion;
+mod replace_in_files;
 mod response_actions;
 mod reveal;
 mod review;
