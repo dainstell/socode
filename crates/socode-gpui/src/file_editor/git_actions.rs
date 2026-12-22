@@ -45,10 +45,10 @@ fn keys(mac: &'static str, other: &'static str) -> &'static str {
 /// What the Git rows can do with this file, from what is on disk and the
 /// project's last status read, without running git.
 pub(super) struct GitState {
-    pub(super) repo: bool,
+    repo: bool,
     /// Committed: not untracked or only added.
     pub(super) tracked: bool,
-    pub(super) remote: Option<RemoteWeb>,
+    remote: Option<RemoteWeb>,
 }
 
 /// What the annotation column shows of a commit, IntelliJ's View options.
