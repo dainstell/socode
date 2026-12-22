@@ -2562,6 +2562,80 @@ mod tests {
         }
     }
 
+    struct SlideHost {
+        anchor: Point<Pixels>,
+        content_height: f32,
+        card: AnchorSlot,
+    }
+    impl Render for SlideHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                popover("slide-test", Anchor::Point(self.anchor))
+                    .without_animation()
+                    .width(200.)
+                    .track(self.card.clone())
+                    .child(div().h(px(self.content_height))),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn point_popover_stays_inside_the_window_when_taller_than_the_room_below(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let card = AnchorSlot::default();
+        let window = cx.update(|cx| {
+            cx.open_window(
+                gpui::WindowOptions {
+                    window_bounds: Some(gpui::WindowBounds::Windowed(Bounds::new(
+                        point(px(0.), px(0.)),
+                        size(px(800.), px(600.)),
+                    ))),
+                    ..Default::default()
+                },
+                |_, cx| {
+                    cx.new(|_| SlideHost {
+                        anchor: point(px(100.), px(350.)),
+                        // Plus 2px for the frame's 1px border inset gives a 450px card.
+                        content_height: 448.,
+                        card: card.clone(),
+                    })
+                },
+            )
+            .unwrap()
+        });
+        cx.run_until_parked();
+        window
+            .update(cx, |host, window, _| {
+                let viewport = window.viewport_size();
+                let bounds = host.card.get().expect("card bounds are tracked");
+                assert!(bounds.left() >= px(8.));
+                assert!(bounds.right() <= viewport.width - px(8.));
+                assert!(bounds.top() >= px(8.));
+                assert!(bounds.bottom() <= viewport.height - px(8.));
+                assert_eq!(bounds.top(), px(142.));
+                assert_eq!(bounds.bottom(), viewport.height - px(8.));
+            })
+            .unwrap();
+
+        // A card taller than the window is capped to the viewport height minus padding.
+        window
+            .update(cx, |host, _, cx| {
+                host.content_height = 900.;
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |host, window, _| {
+                let viewport = window.viewport_size();
+                let bounds = host.card.get().expect("card bounds are tracked");
+                assert_eq!(bounds.top(), px(8.));
+                assert_eq!(bounds.bottom(), viewport.height - px(8.));
+            })
+            .unwrap();
+    }
+
     struct MenuHost {
         menu: Entity<Menu>,
         anchor: Point<Pixels>,
@@ -2843,6 +2917,53 @@ mod tests {
             &with(|o| o.side = Side::Right),
         );
         assert_eq!((low.top, low.max_height), (Some(292.), 300.));
+    }
+
+    #[test]
+    fn point_popovers_flip_slide_and_cap_to_stay_in_the_viewport() {
+        let slide = with(|o| o.slide = true);
+        // Fits below the click: opens below with the usual gap.
+        let below = place(anchor(100., 100., 0., 0.), (200., 200.), VIEWPORT, &slide);
+        assert_eq!(below.side, Side::Bottom);
+        assert_eq!((below.top, below.bottom), (Some(106.), None));
+
+        // Fits above the click: flips above, bottom at click minus gap.
+        let above = place(anchor(100., 550., 0., 0.), (200., 200.), VIEWPORT, &slide);
+        assert_eq!(above.side, Side::Top);
+        assert_eq!((above.top, above.bottom), (None, Some(56.)));
+
+        // Fits neither below nor above, but fits in the window: slides to the bottom padding.
+        let slid = place(anchor(100., 300., 0., 0.), (200., 450.), VIEWPORT, &slide);
+        assert_eq!(
+            (slid.top, slid.bottom, slid.max_height),
+            (Some(142.), None, 450.)
+        );
+
+        // Even when above has more room than below, still slides when neither holds the card.
+        let slid_upper = place(anchor(100., 350., 0., 0.), (200., 450.), VIEWPORT, &slide);
+        assert_eq!(
+            (slid_upper.top, slid_upper.bottom, slid_upper.max_height),
+            (Some(142.), None, 450.)
+        );
+
+        // Taller than the viewport minus twice the padding: caps and starts at the top padding.
+        let capped = place(anchor(100., 300., 0., 0.), (200., 900.), VIEWPORT, &slide);
+        assert_eq!(
+            (capped.top, capped.bottom, capped.max_height),
+            (Some(8.), None, 584.)
+        );
+
+        // Without slide, Side::Bottom keeps the existing pinned-top placement.
+        let pinned = place(
+            anchor(100., 300., 0., 0.),
+            (200., 450.),
+            VIEWPORT,
+            &Options::default(),
+        );
+        assert_eq!(
+            (pinned.side, pinned.top, pinned.bottom, pinned.max_height),
+            (Side::Bottom, Some(306.), None, 286.)
+        );
     }
 
     #[gpui::test]

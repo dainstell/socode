@@ -454,6 +454,10 @@ mod tests {
     }
 
     fn setup(cx: &mut TestAppContext) -> Setup {
+        setup_sized(cx, None)
+    }
+
+    fn setup_sized(cx: &mut TestAppContext, window_size: Option<(f32, f32)>) -> Setup {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("seed.sql");
         std::fs::write(
@@ -475,8 +479,18 @@ mod tests {
         let path = file.to_string_lossy().into_owned();
         let database_dir = db.path().to_owned();
         let root = dir.path().to_string_lossy().into_owned();
+        let options = match window_size {
+            Some((width, height)) => gpui::WindowOptions {
+                window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::new(
+                    gpui::point(gpui::px(0.), gpui::px(0.)),
+                    gpui::size(gpui::px(width), gpui::px(height)),
+                ))),
+                ..Default::default()
+            },
+            None => Default::default(),
+        };
         let window = cx.update(|cx| {
-            cx.open_window(Default::default(), |_, cx| {
+            cx.open_window(options, |_, cx| {
                 let git = cx.new(|cx| crate::git_status::ProjectGit::new(root, cx));
                 cx.new(|cx| {
                     let mut editor = FileEditor::new(path, git, cx);
@@ -633,6 +647,124 @@ mod tests {
             s.window
                 .read_with(visual, |editor, _| editor.code_menu.is_none())
                 .unwrap()
+        );
+    }
+
+    #[gpui::test]
+    fn code_menu_stays_inside_the_window_near_the_bottom_and_scrolls_when_short(
+        cx: &mut TestAppContext,
+    ) {
+        // Window tall enough for the whole menu, clicked near the bottom: it slides up.
+        let s = setup_sized(cx, Some((800., 700.)));
+        let visual = &mut VisualTestContext::from_window(s.window.into(), cx);
+        let before_wrap = s
+            .window
+            .read_with(visual, |editor, cx| editor.input.read(cx).word_wrap())
+            .unwrap();
+        s.window
+            .update(visual, |editor, window, cx| {
+                editor.open_code_menu(gpui::point(gpui::px(200.), gpui::px(620.)), window, cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        let (surface, viewport) = s
+            .window
+            .update(visual, |editor, window, cx| {
+                let surface = editor
+                    .code_menu
+                    .as_ref()
+                    .unwrap()
+                    .menu
+                    .read(cx)
+                    .surface_region()
+                    .get()
+                    .expect("code menu surface bounds are tracked");
+                (surface, window.viewport_size())
+            })
+            .unwrap();
+        assert!(surface.top() >= gpui::px(8.));
+        assert!(surface.bottom() <= viewport.height - gpui::px(8.));
+        assert!(surface.left() >= gpui::px(8.));
+        assert!(surface.right() <= viewport.width - gpui::px(8.));
+        let wrap = visual
+            .debug_bounds("menu-action-wrap")
+            .expect("Soft-Wrap row is drawn");
+        assert!(wrap.top() >= surface.top());
+        assert!(wrap.bottom() <= surface.bottom());
+        visual.simulate_click(wrap.center(), Modifiers::default());
+        visual.run_until_parked();
+        assert_ne!(
+            s.window
+                .read_with(visual, |editor, cx| editor.input.read(cx).word_wrap())
+                .unwrap(),
+            before_wrap,
+            "Soft-Wrap is clickable after the menu slides"
+        );
+
+        // Window too short for the whole menu: capped to window height and rows scroll.
+        let short = setup_sized(cx, Some((800., 360.)));
+        let visual = &mut VisualTestContext::from_window(short.window.into(), cx);
+        let before_wrap = short
+            .window
+            .read_with(visual, |editor, cx| editor.input.read(cx).word_wrap())
+            .unwrap();
+        short
+            .window
+            .update(visual, |editor, window, cx| {
+                editor.open_code_menu(gpui::point(gpui::px(200.), gpui::px(300.)), window, cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        let (surface, viewport) = short
+            .window
+            .update(visual, |editor, window, cx| {
+                let surface = editor
+                    .code_menu
+                    .as_ref()
+                    .unwrap()
+                    .menu
+                    .read(cx)
+                    .surface_region()
+                    .get()
+                    .expect("short code menu surface bounds are tracked");
+                (surface, window.viewport_size())
+            })
+            .unwrap();
+        assert_eq!(surface.top(), gpui::px(8.));
+        assert!(surface.bottom() <= viewport.height - gpui::px(8.));
+
+        // Wrapping upward to the last item scrolls Soft-Wrap into the visible card.
+        visual.simulate_keystrokes("up");
+        visual.run_until_parked();
+        short
+            .window
+            .read_with(visual, |editor, cx| {
+                let offset = editor
+                    .code_menu
+                    .as_ref()
+                    .unwrap()
+                    .menu
+                    .read(cx)
+                    .scroll_handle()
+                    .offset()
+                    .y;
+                assert!(offset < gpui::px(0.), "the menu rows scrolled");
+            })
+            .unwrap();
+        let wrap = visual
+            .debug_bounds("menu-action-wrap")
+            .expect("Soft-Wrap row is drawn after scrolling");
+        assert!(wrap.top() >= surface.top());
+        assert!(wrap.bottom() <= surface.bottom());
+        visual.simulate_click(wrap.center(), Modifiers::default());
+        visual.run_until_parked();
+        assert_ne!(
+            short
+                .window
+                .read_with(visual, |editor, cx| editor.input.read(cx).word_wrap())
+                .unwrap(),
+            before_wrap,
+            "Soft-Wrap is clickable after scrolling a capped menu"
         );
     }
 
