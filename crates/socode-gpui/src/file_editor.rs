@@ -223,6 +223,31 @@ impl SearchDisplay {
     }
 }
 
+/// Maps a byte offset from `old` into `new` by matching their common byte
+/// prefix and suffix. Offsets inside the changed span clamp to the start of
+/// the change; comparing raw bytes avoids UTF-8 boundary panics.
+fn map_offset(offset: usize, old: &str, new: &str) -> usize {
+    let (old, new) = (old.as_bytes(), new.as_bytes());
+    let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let room = old.len().min(new.len()) - prefix;
+    let suffix = old
+        .iter()
+        .rev()
+        .zip(new.iter().rev())
+        .take(room)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let old_suffix = old.len() - suffix;
+    let new_suffix = new.len() - suffix;
+    if offset <= prefix {
+        offset
+    } else if offset >= old_suffix {
+        new_suffix + (offset - old_suffix)
+    } else {
+        prefix
+    }
+}
+
 pub(crate) struct FileEditor {
     pub path: String,
     git: Entity<ProjectGit>,
@@ -263,9 +288,10 @@ pub(crate) struct FileEditor {
     pub show_diff: bool,
     change_index: usize,
     match_index: usize,
-    /// Byte offset of the current match, preserved across consecutive edits
+    /// Byte offset of the current match in `match_text`, mapped across edits
     /// while `matches` is cleared.
     match_offset: usize,
+    match_text: SharedString,
     document: Option<TextDocument>,
     image: Option<Arc<Image>>,
     media: Option<Entity<media::MediaPreview>>,
@@ -445,6 +471,7 @@ impl FileEditor {
             matches: Vec::new(),
             match_index: 0,
             match_offset: 0,
+            match_text: SharedString::default(),
             document: None,
             image: None,
             media: None,
@@ -779,9 +806,13 @@ impl FileEditor {
                 .update(cx, |input, cx| input.schedule_completion(false, cx));
         }
         if self.search_open {
+            let current = self.input.read(cx).content.clone();
+            let mapped = map_offset(self.match_offset, &self.match_text, &current);
+            self.set_match_anchor(mapped, current);
             self.find_matches(select, cx);
         } else {
             self.matches.clear();
+            self.set_match_anchor(0, SharedString::default());
         }
         cx.notify();
     }
@@ -1222,6 +1253,10 @@ impl FileEditor {
         window.focus(&self.search.focus_handle(cx), cx);
         cx.notify();
     }
+    fn set_match_anchor(&mut self, offset: usize, text: SharedString) {
+        self.match_offset = offset;
+        self.match_text = text;
+    }
     fn find_matches(&mut self, select: bool, cx: &mut Context<Self>) {
         let source = self.input.read(cx).content.clone();
         let query = self.search.read(cx).content.clone();
@@ -1232,7 +1267,7 @@ impl FileEditor {
         if query.is_empty() {
             self.search_task = None;
             self.match_index = 0;
-            self.match_offset = 0;
+            self.set_match_anchor(0, source);
             self.search_display = SearchDisplay::default();
             self.input
                 .update(cx, |i, cx| i.set_search_matches(Vec::new(), cx));
@@ -1274,7 +1309,8 @@ impl FileEditor {
                     .iter()
                     .position(|m| m.from >= previous)
                     .unwrap_or(0);
-                this.match_offset = this.matches.get(this.match_index).map_or(0, |m| m.from);
+                let offset = this.matches.get(this.match_index).map_or(0, |m| m.from);
+                this.set_match_anchor(offset, source);
                 this.search_display = SearchDisplay {
                     count: this.matches.len(),
                     index: this.match_index,
@@ -1299,11 +1335,14 @@ impl FileEditor {
         }
         self.match_index = (self.match_index as isize + if backwards { -1 } else { 1 })
             .rem_euclid(self.matches.len() as isize) as usize;
-        let m = &self.matches[self.match_index];
-        self.match_offset = m.from;
+        let (from, to) = {
+            let m = &self.matches[self.match_index];
+            (m.from, m.to)
+        };
+        let text = self.input.read(cx).content.clone();
+        self.set_match_anchor(from, text);
         self.search_display.index = self.match_index;
-        self.input
-            .update(cx, |i, cx| i.select_range(m.from..m.to, cx));
+        self.input.update(cx, |i, cx| i.select_range(from..to, cx));
         cx.notify();
     }
     fn replace_matches(&mut self, all: bool, cx: &mut Context<Self>) {
@@ -1321,21 +1360,17 @@ impl FileEditor {
             text.replace_range(m.from..m.to, &m.insert);
             m.from + m.insert.len()
         };
-        let before = self.input.read(cx).content.clone();
+        if !all {
+            self.select_after_edit = true;
+        }
         self.input.update(cx, |i, cx| {
             i.replace_bytes(0..i.content.len(), &text, cursor, cx)
         });
         if !all {
-            let after = self.input.read(cx).content.clone();
-            let replaced = after != before
-                || (!before.is_empty() && !std::ptr::eq(before.as_ptr(), after.as_ptr()));
-            if replaced {
-                self.select_after_edit = true;
-                let this = cx.entity().downgrade();
-                cx.defer(move |cx| {
-                    let _ = this.update(cx, |this, _| this.select_after_edit = false);
-                });
-            }
+            let this = cx.entity().downgrade();
+            cx.defer(move |cx| {
+                let _ = this.update(cx, |this, _| this.select_after_edit = false);
+            });
         }
     }
     fn step_change(&mut self, backwards: bool, cx: &mut Context<Self>) {
@@ -2563,6 +2598,172 @@ mod tests {
                     e.search_display.status(),
                     ("No results".into(), true, false)
                 );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn edits_and_reloads_before_the_current_match_keep_it_current(cx: &mut TestAppContext) {
+        let original = "a = set()\nplain\nb = set()\nother\nc = set()\n";
+        let (dir, window) = open_find_test_window(cx, original);
+        let path = dir.path().join("sample.py");
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        let m = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        window
+            .update(cx, |e, w, cx| w.focus(&e.input.focus_handle(cx), cx))
+            .unwrap();
+        cx.simulate_keystrokes(&format!("{m}-f"));
+        cx.simulate_input("set");
+        cx.run_until_parked();
+
+        // Deleting before match 2 keeps match 2 current.
+        cx.simulate_keystrokes("f3");
+        let after_plain = "a = set()\nplain".len();
+        window
+            .update(cx, |e, w, cx| {
+                assert_eq!(e.match_index, 1);
+                e.input
+                    .update(cx, |i, cx| i.select_range(after_plain..after_plain, cx));
+                w.focus(&e.input.focus_handle(cx), cx);
+            })
+            .unwrap();
+        cx.simulate_keystrokes("backspace");
+        window
+            .update(cx, |e, _, cx| {
+                assert_eq!(e.matches.len(), 3);
+                assert_eq!(e.match_index, 1);
+                assert_eq!(e.search_display.status(), ("2 of 3".into(), false, true));
+                assert_eq!(
+                    e.input.read(cx).selection_range(),
+                    (after_plain - 1)..(after_plain - 1)
+                );
+            })
+            .unwrap();
+
+        // Deleting before match 3 keeps match 3 current rather than wrapping.
+        cx.simulate_keystrokes("f3");
+        let after_plai = after_plain - 1;
+        window
+            .update(cx, |e, w, cx| {
+                assert_eq!(e.match_index, 2);
+                e.input
+                    .update(cx, |i, cx| i.select_range(after_plai..after_plai, cx));
+                w.focus(&e.input.focus_handle(cx), cx);
+            })
+            .unwrap();
+        cx.simulate_keystrokes("backspace");
+        window
+            .update(cx, |e, _, cx| {
+                assert_eq!(e.matches.len(), 3);
+                assert_eq!(e.match_index, 2);
+                assert_eq!(e.search_display.status(), ("3 of 3".into(), false, true));
+                assert_eq!(
+                    e.input.read(cx).selection_range(),
+                    (after_plai - 1)..(after_plai - 1)
+                );
+            })
+            .unwrap();
+
+        // Pasting more bytes than the gap between matches 2 and 3 into line 2
+        // keeps match 3 current instead of slipping back to match 2.
+        let pasted = "012345678901234567890123456789";
+        let before_paste = after_plai - 1;
+        cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(pasted.into())));
+        cx.simulate_keystrokes(&format!("{m}-v"));
+        window
+            .update(cx, |e, _, cx| {
+                assert_eq!(e.matches.len(), 3);
+                assert_eq!(e.match_index, 2);
+                assert_eq!(e.search_display.status(), ("3 of 3".into(), false, true));
+                let caret = before_paste + pasted.len();
+                assert_eq!(e.input.read(cx).selection_range(), caret..caret);
+            })
+            .unwrap();
+
+        // Two deletions in a row before the search answers both shift the
+        // stored offset, keeping match 2 current.
+        cx.simulate_keystrokes("shift-f3");
+        let after_paste = before_paste + pasted.len();
+        window
+            .update(cx, |e, w, cx| {
+                assert_eq!(e.match_index, 1);
+                e.input
+                    .update(cx, |i, cx| i.select_range(after_paste..after_paste, cx));
+                w.focus(&e.input.focus_handle(cx), cx);
+            })
+            .unwrap();
+        cx.update(|w, cx| {
+            w.dispatch_keystroke(gpui::Keystroke::parse("backspace").unwrap(), cx);
+        });
+        window
+            .update(cx, |e, _, _| assert!(e.matches.is_empty()))
+            .unwrap();
+        cx.update(|w, cx| {
+            w.dispatch_keystroke(gpui::Keystroke::parse("backspace").unwrap(), cx);
+        });
+        cx.run_until_parked();
+        window
+            .update(cx, |e, _, cx| {
+                assert_eq!(e.matches.len(), 3);
+                assert_eq!(e.match_index, 1);
+                assert_eq!(e.search_display.status(), ("2 of 3".into(), false, true));
+                let caret = after_paste - 2;
+                assert_eq!(e.input.read(cx).selection_range(), caret..caret);
+            })
+            .unwrap();
+
+        // Reloading from disk when text before the current match shrinks or
+        // grows keeps the current match and leaves the caret alone.
+        window
+            .update(cx, |e, _, cx| {
+                e.dirty = false;
+                e.load(true, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |e, _, _| assert_eq!(e.match_index, 1))
+            .unwrap();
+        cx.simulate_keystrokes("f3");
+        let on_line_two = "a = set()\np".len();
+        window
+            .update(cx, |e, w, cx| {
+                assert!(!e.dirty);
+                assert_eq!(e.match_index, 2);
+                e.input
+                    .update(cx, |i, cx| i.select_range(on_line_two..on_line_two, cx));
+                w.focus(&e.input.focus_handle(cx), cx);
+            })
+            .unwrap();
+        std::fs::write(&path, "a = set()\np\nb = set()\nother\nc = set()\n").unwrap();
+        window.update(cx, |e, _, cx| e.load(false, cx)).unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |e, _, cx| {
+                assert_eq!(e.matches.len(), 3);
+                assert_eq!(e.match_index, 2);
+                assert_eq!(e.search_display.status(), ("3 of 3".into(), false, true));
+                assert_eq!(e.input.read(cx).selection_range(), on_line_two..on_line_two);
+            })
+            .unwrap();
+        std::fs::write(
+            &path,
+            format!("a = set()\np{pasted}\nb = set()\nother\nc = set()\n"),
+        )
+        .unwrap();
+        window.update(cx, |e, _, cx| e.load(false, cx)).unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |e, _, cx| {
+                assert_eq!(e.matches.len(), 3);
+                assert_eq!(e.match_index, 2);
+                assert_eq!(e.search_display.status(), ("3 of 3".into(), false, true));
+                assert_eq!(e.input.read(cx).selection_range(), on_line_two..on_line_two);
             })
             .unwrap();
     }
