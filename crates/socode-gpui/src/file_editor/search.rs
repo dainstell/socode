@@ -142,7 +142,7 @@ impl FileEditor {
                                 toggle("match-case", "Aa", "Match Case", self.match_case).on_click(
                                     cx.listener(|this, _, _, cx| {
                                         this.match_case = !this.match_case;
-                                        this.find_matches(cx);
+                                        this.find_matches(true, cx);
                                     }),
                                 ),
                             )
@@ -150,14 +150,14 @@ impl FileEditor {
                                 toggle("whole-word", "ab", "Match Whole Word", self.whole_word)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.whole_word = !this.whole_word;
-                                        this.find_matches(cx);
+                                        this.find_matches(true, cx);
                                     })),
                             )
                             .child(
                                 toggle("use-regex", ".*", "Use Regular Expression", self.regex)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.regex = !this.regex;
-                                        this.find_matches(cx);
+                                        this.find_matches(true, cx);
                                     })),
                             ),
                     )

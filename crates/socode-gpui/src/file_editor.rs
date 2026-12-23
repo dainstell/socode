@@ -222,6 +222,8 @@ pub(crate) struct FileEditor {
     regex: bool,
     search_invalid: bool,
     search_task: Option<Task<()>>,
+    /// Set by single Replace so the `Changed` it triggers selects the next match.
+    select_after_edit: bool,
     matches: Vec<crate::editor_analysis::SearchMatch>,
     autosave: Option<Task<()>>,
     formatting: Option<Task<()>>,
@@ -323,13 +325,13 @@ impl FileEditor {
                 cx.notify();
             }),
             cx.subscribe(&search, |this, _, _: &input::Changed, cx| {
-                this.find_matches(cx)
+                this.find_matches(true, cx)
             }),
             cx.subscribe(&search, |this, _, _: &input::Submitted, cx| {
                 this.step_match(false, cx)
             }),
             cx.subscribe(&replacement, |this, _, _: &input::Changed, cx| {
-                this.find_matches(cx)
+                this.find_matches(true, cx)
             }),
             cx.subscribe(&replacement, |this, _, _: &input::Submitted, cx| {
                 this.replace_matches(false, cx)
@@ -400,6 +402,7 @@ impl FileEditor {
             regex: false,
             search_invalid: false,
             search_task: None,
+            select_after_edit: false,
             autosave: None,
             formatting: None,
             notice: None,
@@ -726,6 +729,7 @@ impl FileEditor {
     }
     fn edited(&mut self, cx: &mut Context<Self>) {
         self.code_menu = None;
+        let select = std::mem::take(&mut self.select_after_edit);
         let Some(doc) = &self.document else { return };
         let dirty = self.input.read(cx).content.as_ref() != doc.text;
         if self.dirty != dirty {
@@ -740,7 +744,9 @@ impl FileEditor {
                 .update(cx, |input, cx| input.schedule_completion(false, cx));
         }
         if self.search_open {
-            self.find_matches(cx);
+            self.find_matches(select, cx);
+        } else {
+            self.matches.clear();
         }
         cx.notify();
     }
@@ -1173,7 +1179,7 @@ impl FileEditor {
         let query = self.search.read(cx).content.len();
         if query > 0 {
             if reopened {
-                self.find_matches(cx);
+                self.find_matches(true, cx);
             }
             self.search
                 .update(cx, |field, cx| field.select_range(0..query, cx));
@@ -1181,7 +1187,7 @@ impl FileEditor {
         window.focus(&self.search.focus_handle(cx), cx);
         cx.notify();
     }
-    fn find_matches(&mut self, cx: &mut Context<Self>) {
+    fn find_matches(&mut self, select: bool, cx: &mut Context<Self>) {
         let source = self.input.read(cx).content.clone();
         let query = self.search.read(cx).content.clone();
         let replacement = self.replacement.read(cx).content.clone();
@@ -1222,7 +1228,7 @@ impl FileEditor {
                 let ranges = this.matches.iter().map(|m| m.from..m.to).collect();
                 this.input
                     .update(cx, |i, cx| i.set_search_matches(ranges, cx));
-                if let Some(m) = this.matches.get(this.match_index) {
+                if select && let Some(m) = this.matches.get(this.match_index) {
                     this.input
                         .update(cx, |i, cx| i.select_range(m.from..m.to, cx));
                 }
@@ -1257,9 +1263,22 @@ impl FileEditor {
             text.replace_range(m.from..m.to, &m.insert);
             m.from + m.insert.len()
         };
+        let before = self.input.read(cx).content.clone();
         self.input.update(cx, |i, cx| {
             i.replace_bytes(0..i.content.len(), &text, cursor, cx)
         });
+        if !all {
+            let after = self.input.read(cx).content.clone();
+            let replaced = after != before
+                || (!before.is_empty() && !std::ptr::eq(before.as_ptr(), after.as_ptr()));
+            if replaced {
+                self.select_after_edit = true;
+                let this = cx.entity().downgrade();
+                cx.defer(move |cx| {
+                    let _ = this.update(cx, |this, _| this.select_after_edit = false);
+                });
+            }
+        }
     }
     fn step_change(&mut self, backwards: bool, cx: &mut Context<Self>) {
         let changes = &self.input.read(cx).editor_analysis().changes;
@@ -1580,7 +1599,7 @@ impl gpui::Render for FileEditor {
             .on_action(cx.listener(|this, _: &MatchCase, _, cx| {
                 if this.search_open {
                     this.match_case = !this.match_case;
-                    this.find_matches(cx);
+                    this.find_matches(true, cx);
                 } else {
                     cx.propagate();
                 }
@@ -1588,7 +1607,7 @@ impl gpui::Render for FileEditor {
             .on_action(cx.listener(|this, _: &WholeWord, _, cx| {
                 if this.search_open {
                     this.whole_word = !this.whole_word;
-                    this.find_matches(cx);
+                    this.find_matches(true, cx);
                 } else {
                     cx.propagate();
                 }
@@ -1596,7 +1615,7 @@ impl gpui::Render for FileEditor {
             .on_action(cx.listener(|this, _: &Regex, _, cx| {
                 if this.search_open {
                     this.regex = !this.regex;
-                    this.find_matches(cx);
+                    this.find_matches(true, cx);
                 } else {
                     cx.propagate();
                 }
@@ -1936,6 +1955,341 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(state(cx), ("$5".into(), 1, false, true, false, false));
         std::fs::remove_file(path).unwrap();
+    }
+
+    fn open_find_test_window(
+        cx: &mut TestAppContext,
+        text: &str,
+    ) -> (tempfile::TempDir, gpui::WindowHandle<FileEditor>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.py");
+        std::fs::write(&path, text).unwrap();
+        let file = path.to_string_lossy().into_owned();
+        let root = dir.path().to_string_lossy().into_owned();
+        let window = cx.update(|cx| {
+            input::bind(cx);
+            bind(cx);
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.), px(0.)),
+                        size(px(600.), px(400.)),
+                    ))),
+                    ..Default::default()
+                },
+                |_, cx| {
+                    let git = cx.new(|cx| ProjectGit::new(root, cx));
+                    cx.new(|cx| FileEditor::new(file, git, cx))
+                },
+            )
+            .unwrap()
+        });
+        (dir, window)
+    }
+
+    #[gpui::test]
+    fn typing_with_find_open_keeps_the_caret_and_updates_matches(cx: &mut TestAppContext) {
+        let original = "a = set()\nplain\nb = set()\nother\nc = set()\n";
+        let (_dir, window) = open_find_test_window(cx, original);
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        let m = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        window
+            .update(cx, |e, w, cx| w.focus(&e.input.focus_handle(cx), cx))
+            .unwrap();
+        cx.simulate_keystrokes(&format!("{m}-f"));
+        cx.simulate_input("set");
+        cx.run_until_parked();
+        let after_plain = "a = set()\nplain".len();
+        window
+            .update(cx, |e, w, cx| {
+                assert_eq!(e.matches.len(), 3);
+                e.input
+                    .update(cx, |i, cx| i.select_range(after_plain..after_plain, cx));
+                w.focus(&e.input.focus_handle(cx), cx);
+            })
+            .unwrap();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        window
+            .update(cx, |e, w, cx| {
+                let input = e.input.read(cx);
+                assert_eq!(
+                    input.content.as_ref(),
+                    "a = set()\nplain\n\nb = set()\nother\nc = set()\n"
+                );
+                assert_eq!(
+                    input.selection_range(),
+                    (after_plain + 1)..(after_plain + 1)
+                );
+                assert_eq!(input.cursor_location(), (3, 1));
+                assert!(e.input.focus_handle(cx).is_focused(w));
+                assert_eq!(e.matches.len(), 3);
+            })
+            .unwrap();
+        cx.simulate_input("x");
+        cx.run_until_parked();
+        window
+            .update(cx, |e, w, cx| {
+                let input = e.input.read(cx);
+                assert_eq!(
+                    input.content.as_ref(),
+                    "a = set()\nplain\nx\nb = set()\nother\nc = set()\n"
+                );
+                assert_eq!(
+                    input.selection_range(),
+                    (after_plain + 2)..(after_plain + 2)
+                );
+                assert_eq!(input.cursor_location(), (3, 2));
+                assert!(e.input.focus_handle(cx).is_focused(w));
+                assert_eq!(e.matches.len(), 3);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn undo_redo_and_multiple_carets_keep_their_place_while_find_is_open(cx: &mut TestAppContext) {
+        let original = "a = set()\nplain\nb = set()\nother\nc = set()\n";
+        let (_dir, window) = open_find_test_window(cx, original);
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        let m = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        window
+            .update(cx, |e, w, cx| w.focus(&e.input.focus_handle(cx), cx))
+            .unwrap();
+        cx.simulate_keystrokes(&format!("{m}-f"));
+        cx.simulate_input("set");
+        cx.run_until_parked();
+        let after_plain = "a = set()\nplain".len();
+        window
+            .update(cx, |e, w, cx| {
+                e.input
+                    .update(cx, |i, cx| i.select_range(after_plain..after_plain, cx));
+                w.focus(&e.input.focus_handle(cx), cx);
+            })
+            .unwrap();
+        cx.simulate_input("!");
+        cx.run_until_parked();
+        cx.simulate_keystrokes(&format!("{m}-z"));
+        cx.run_until_parked();
+        window
+            .update(cx, |e, _, cx| {
+                let input = e.input.read(cx);
+                assert_eq!(input.content.as_ref(), original);
+                assert_eq!(input.selection_range(), after_plain..after_plain);
+                assert_eq!(e.matches.len(), 3);
+            })
+            .unwrap();
+        cx.simulate_keystrokes(&format!("{m}-shift-z"));
+        cx.run_until_parked();
+        window
+            .update(cx, |e, _, cx| {
+                let input = e.input.read(cx);
+                assert_eq!(
+                    input.content.as_ref(),
+                    "a = set()\nplain!\nb = set()\nother\nc = set()\n"
+                );
+                assert_eq!(
+                    input.selection_range(),
+                    (after_plain + 1)..(after_plain + 1)
+                );
+                assert_eq!(e.matches.len(), 3);
+            })
+            .unwrap();
+        // Add a second caret on the line below and type twice: neither edit's
+        // search collapses the extra caret.
+        let plain_start = "a = set()\n".len();
+        window
+            .update(cx, |e, _, cx| {
+                e.input
+                    .update(cx, |i, cx| i.select_range(plain_start..plain_start, cx));
+            })
+            .unwrap();
+        cx.simulate_keystrokes(input::caret_keys()[2]);
+        cx.simulate_input("x");
+        cx.run_until_parked();
+        cx.simulate_input("y");
+        cx.run_until_parked();
+        window
+            .update(cx, |e, _, cx| {
+                let input = e.input.read(cx);
+                assert_eq!(
+                    input.content.as_ref(),
+                    "a = set()\nxyplain!\nxyb = set()\nother\nc = set()\n"
+                );
+                let second_caret = "a = set()\nxyplain!\nxy".len();
+                assert_eq!(input.selection_range(), second_caret..second_caret);
+                assert_eq!(e.matches.len(), 3);
+            })
+            .unwrap();
+        cx.simulate_keystrokes(&format!("{m}-z"));
+        cx.run_until_parked();
+        cx.simulate_input("z");
+        cx.run_until_parked();
+        window
+            .update(cx, |e, _, cx| {
+                let input = e.input.read(cx);
+                assert_eq!(
+                    input.content.as_ref(),
+                    "a = set()\nzplain!\nzb = set()\nother\nc = set()\n"
+                );
+                assert_eq!(e.matches.len(), 3);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn replace_walks_matches_and_a_refused_replace_does_not_move_the_next_edit(
+        cx: &mut TestAppContext,
+    ) {
+        let original = "a = set()\nplain\nb = set()\nother\nc = set()\n";
+        let (_dir, window) = open_find_test_window(cx, original);
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        let m = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        window
+            .update(cx, |e, w, cx| w.focus(&e.input.focus_handle(cx), cx))
+            .unwrap();
+        cx.simulate_keystrokes(&format!("{m}-f"));
+        cx.simulate_input("set");
+        let replace = cx.debug_bounds("replace-with").unwrap();
+        cx.simulate_click(
+            replace.origin + point(px(3.), px(3.)),
+            gpui::Modifiers::default(),
+        );
+        cx.simulate_input("get");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        window
+            .update(cx, |e, _, cx| {
+                let input = e.input.read(cx);
+                assert_eq!(
+                    input.content.as_ref(),
+                    "a = get()\nplain\nb = set()\nother\nc = set()\n"
+                );
+                let second = input.content.find("set").unwrap();
+                assert_eq!(input.selection_range(), second..second + 3);
+                assert_eq!(e.matches.len(), 2);
+            })
+            .unwrap();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        window
+            .update(cx, |e, _, cx| {
+                let input = e.input.read(cx);
+                assert_eq!(
+                    input.content.as_ref(),
+                    "a = get()\nplain\nb = get()\nother\nc = set()\n"
+                );
+                let third = input.content.find("set").unwrap();
+                assert_eq!(input.selection_range(), third..third + 3);
+                assert_eq!(e.matches.len(), 1);
+            })
+            .unwrap();
+        // A Replace refused by a read-only input must not leave the select
+        // flag armed for the user's next edit.
+        window
+            .update(cx, |e, _, cx| {
+                e.input.update(cx, |i, _| i.set_read_only(true));
+            })
+            .unwrap();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        let after_plain = "a = get()\nplain".len();
+        window
+            .update(cx, |e, w, cx| {
+                e.input.update(cx, |i, cx| {
+                    i.set_read_only(false);
+                    i.select_range(after_plain..after_plain, cx);
+                });
+                w.focus(&e.input.focus_handle(cx), cx);
+            })
+            .unwrap();
+        cx.simulate_input("x");
+        cx.run_until_parked();
+        window
+            .update(cx, |e, _, cx| {
+                let input = e.input.read(cx);
+                assert_eq!(
+                    input.content.as_ref(),
+                    "a = get()\nplainx\nb = get()\nother\nc = set()\n"
+                );
+                assert_eq!(
+                    input.selection_range(),
+                    (after_plain + 1)..(after_plain + 1)
+                );
+                assert_eq!(e.matches.len(), 1);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn query_changes_and_match_case_still_select_a_match(cx: &mut TestAppContext) {
+        let original = "Alpha = 1\nalpha = 2\nbeta = 3\n";
+        let (_dir, window) = open_find_test_window(cx, original);
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        let m = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        window
+            .update(cx, |e, w, cx| w.focus(&e.input.focus_handle(cx), cx))
+            .unwrap();
+        cx.simulate_keystrokes(&format!("{m}-f"));
+        cx.simulate_input("alpha");
+        cx.run_until_parked();
+        let end = original.len() - 1;
+        window
+            .update(cx, |e, w, cx| {
+                assert_eq!(e.matches.len(), 2);
+                assert_eq!(e.input.read(cx).selection_range(), 0..5);
+                e.input.update(cx, |i, cx| i.select_range(end..end, cx));
+                w.focus(&e.input.focus_handle(cx), cx);
+            })
+            .unwrap();
+        // Toggling Match Case selects the matching lowercase occurrence.
+        cx.simulate_keystrokes("alt-c");
+        cx.run_until_parked();
+        let lower = original.find("alpha").unwrap();
+        window
+            .update(cx, |e, _, cx| {
+                assert!(e.match_case);
+                assert_eq!(e.matches.len(), 1);
+                assert_eq!(e.input.read(cx).selection_range(), lower..lower + 5);
+                e.input.update(cx, |i, cx| i.select_range(0..0, cx));
+            })
+            .unwrap();
+        // Changing the query selects its match.
+        let find = cx.debug_bounds("find-query").unwrap();
+        cx.simulate_click(
+            find.origin + point(px(3.), px(3.)),
+            gpui::Modifiers::default(),
+        );
+        cx.simulate_keystrokes(&format!("{m}-a"));
+        cx.simulate_input("beta");
+        cx.run_until_parked();
+        let beta = original.find("beta").unwrap();
+        window
+            .update(cx, |e, _, cx| {
+                assert_eq!(e.matches.len(), 1);
+                assert_eq!(e.input.read(cx).selection_range(), beta..beta + 4);
+            })
+            .unwrap();
     }
 
     #[gpui::test]

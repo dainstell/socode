@@ -48,7 +48,7 @@ fn replace_is_one_undo_and_autosave_formats_with_original_encoding(cx: &mut Test
         .update(cx, |e, w, cx| {
             assert!(!e.dirty);
             e.open_search(w, cx);
-            e.find_matches(cx);
+            e.find_matches(true, cx);
         })
         .unwrap();
     cx.run_until_parked();
