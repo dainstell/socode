@@ -192,6 +192,37 @@ pub(crate) enum FileEvent {
     ShowInExplorer(String),
 }
 
+/// The last settled result shown by the find bar, kept on screen while a new
+/// search is running so the bar never flashes red.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SearchDisplay {
+    count: usize,
+    index: usize,
+    empty: bool,
+    invalid: bool,
+}
+
+impl SearchDisplay {
+    pub(super) fn status(self) -> (String, bool, bool) {
+        let count = if self.invalid {
+            "Invalid regex".into()
+        } else if self.empty {
+            "No results".into()
+        } else if self.count == 0 {
+            String::new()
+        } else {
+            format!(
+                "{} of {}{}",
+                self.index + 1,
+                self.count.min(999),
+                if self.count > 999 { "+" } else { "" }
+            )
+        };
+        let bad = self.invalid || self.empty;
+        (count, bad, self.count > 0)
+    }
+}
+
 pub(crate) struct FileEditor {
     pub path: String,
     git: Entity<ProjectGit>,
@@ -220,7 +251,7 @@ pub(crate) struct FileEditor {
     match_case: bool,
     whole_word: bool,
     regex: bool,
-    search_invalid: bool,
+    search_display: SearchDisplay,
     search_task: Option<Task<()>>,
     /// Set by single Replace so the `Changed` it triggers selects the next match.
     select_after_edit: bool,
@@ -232,6 +263,9 @@ pub(crate) struct FileEditor {
     pub show_diff: bool,
     change_index: usize,
     match_index: usize,
+    /// Byte offset of the current match, preserved across consecutive edits
+    /// while `matches` is cleared.
+    match_offset: usize,
     document: Option<TextDocument>,
     image: Option<Arc<Image>>,
     media: Option<Entity<media::MediaPreview>>,
@@ -400,7 +434,7 @@ impl FileEditor {
             match_case: false,
             whole_word: false,
             regex: false,
-            search_invalid: false,
+            search_display: SearchDisplay::default(),
             search_task: None,
             select_after_edit: false,
             autosave: None,
@@ -410,6 +444,7 @@ impl FileEditor {
             change_index: 0,
             matches: Vec::new(),
             match_index: 0,
+            match_offset: 0,
             document: None,
             image: None,
             media: None,
@@ -1192,39 +1227,60 @@ impl FileEditor {
         let query = self.search.read(cx).content.clone();
         let replacement = self.replacement.read(cx).content.clone();
         let (case, word, regex) = (self.match_case, self.whole_word, self.regex);
-        let previous = self
-            .matches
-            .get(self.match_index)
-            .map(|m| m.from)
-            .unwrap_or(0);
+        let previous = self.match_offset;
         self.matches.clear();
+        if query.is_empty() {
+            self.search_task = None;
+            self.match_index = 0;
+            self.match_offset = 0;
+            self.search_display = SearchDisplay::default();
+            self.input
+                .update(cx, |i, cx| i.set_search_matches(Vec::new(), cx));
+            cx.notify();
+            return;
+        }
         self.search_task = Some(cx.spawn(async move |this, cx| {
             let text = source.clone();
+            let search_query = query.clone();
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    crate::editor_analysis::search(&text, &query, &replacement, case, word, regex)
+                    crate::editor_analysis::search(
+                        &text,
+                        &search_query,
+                        &replacement,
+                        case,
+                        word,
+                        regex,
+                    )
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.input.read(cx).content != source {
+                if this.input.read(cx).content != source || this.search.read(cx).content != query {
                     return;
                 }
-                match result {
+                let invalid = match result {
                     Ok(result) => {
                         this.matches = result.matches;
-                        this.search_invalid = result.invalid;
+                        result.invalid
                     }
                     Err(_) => {
                         this.matches.clear();
-                        this.search_invalid = true;
+                        true
                     }
-                }
+                };
                 this.match_index = this
                     .matches
                     .iter()
                     .position(|m| m.from >= previous)
                     .unwrap_or(0);
+                this.match_offset = this.matches.get(this.match_index).map_or(0, |m| m.from);
+                this.search_display = SearchDisplay {
+                    count: this.matches.len(),
+                    index: this.match_index,
+                    empty: !invalid && this.matches.is_empty(),
+                    invalid,
+                };
                 let ranges = this.matches.iter().map(|m| m.from..m.to).collect();
                 this.input
                     .update(cx, |i, cx| i.set_search_matches(ranges, cx));
@@ -1244,6 +1300,8 @@ impl FileEditor {
         self.match_index = (self.match_index as isize + if backwards { -1 } else { 1 })
             .rem_euclid(self.matches.len() as isize) as usize;
         let m = &self.matches[self.match_index];
+        self.match_offset = m.from;
+        self.search_display.index = self.match_index;
         self.input
             .update(cx, |i, cx| i.select_range(m.from..m.to, cx));
         cx.notify();
@@ -1367,6 +1425,7 @@ impl FileEditor {
         } else if self.search_open {
             self.search_open = false;
             self.search_task = None;
+            self.search_display = SearchDisplay::default();
             self.input
                 .update(cx, |i, cx| i.set_search_matches(Vec::new(), cx));
             window.focus(&self.input.focus_handle(cx), cx);
@@ -2288,6 +2347,222 @@ mod tests {
             .update(cx, |e, _, cx| {
                 assert_eq!(e.matches.len(), 1);
                 assert_eq!(e.input.read(cx).selection_range(), beta..beta + 4);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn consecutive_edits_before_search_answers_keep_the_current_match(cx: &mut TestAppContext) {
+        let original = "a = set()\nplain\nb = set()\nother\nc = set()\n";
+        let (_dir, window) = open_find_test_window(cx, original);
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        let m = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        window
+            .update(cx, |e, w, cx| w.focus(&e.input.focus_handle(cx), cx))
+            .unwrap();
+        cx.simulate_keystrokes(&format!("{m}-f"));
+        cx.simulate_input("set");
+        cx.run_until_parked();
+        // Move to the third match before editing twice in a row.
+        cx.simulate_keystrokes("f3");
+        cx.simulate_keystrokes("f3");
+        let after_plain = "a = set()\nplain".len();
+        window
+            .update(cx, |e, w, cx| {
+                assert_eq!(e.match_index, 2);
+                assert_eq!(e.search_display.status(), ("3 of 3".into(), false, true));
+                e.input
+                    .update(cx, |i, cx| i.select_range(after_plain..after_plain, cx));
+                w.focus(&e.input.focus_handle(cx), cx);
+            })
+            .unwrap();
+        cx.update(|w, cx| {
+            w.dispatch_keystroke(gpui::Keystroke::parse("enter").unwrap(), cx);
+        });
+        // Second edit arrives while the first search is still running.
+        window
+            .update(cx, |e, _, _| assert!(e.matches.is_empty()))
+            .unwrap();
+        cx.update(|w, cx| {
+            w.dispatch_keystroke(
+                gpui::Keystroke {
+                    modifiers: gpui::Modifiers::default(),
+                    key: "x".into(),
+                    key_char: Some("x".into()),
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        window
+            .update(cx, |e, _, cx| {
+                let input = e.input.read(cx);
+                assert_eq!(
+                    input.content.as_ref(),
+                    "a = set()\nplain\nx\nb = set()\nother\nc = set()\n"
+                );
+                assert_eq!(
+                    input.selection_range(),
+                    (after_plain + 2)..(after_plain + 2)
+                );
+                assert_eq!(e.matches.len(), 3);
+                assert_eq!(e.match_index, 2);
+                assert_eq!(e.search_display.status(), ("3 of 3".into(), false, true));
+            })
+            .unwrap();
+        // Deleting the second match when it is current advances to the next
+        // match after its position; deleting the last wraps to the first.
+        cx.simulate_keystrokes("shift-f3");
+        window
+            .update(cx, |e, _, cx| {
+                assert_eq!(e.match_index, 1);
+                let second = e.matches[1].from..e.matches[1].to;
+                e.input.update(cx, |i, cx| i.select_range(second, cx));
+            })
+            .unwrap();
+        cx.simulate_keystrokes("backspace");
+        cx.run_until_parked();
+        window
+            .update(cx, |e, _, cx| {
+                assert_eq!(e.matches.len(), 2);
+                assert_eq!(e.match_index, 1);
+                assert_eq!(e.search_display.status(), ("2 of 2".into(), false, true));
+                let last = e.matches[1].from..e.matches[1].to;
+                e.input.update(cx, |i, cx| i.select_range(last, cx));
+            })
+            .unwrap();
+        cx.simulate_keystrokes("backspace");
+        cx.run_until_parked();
+        window
+            .update(cx, |e, _, _| {
+                assert_eq!(e.matches.len(), 1);
+                assert_eq!(e.match_index, 0);
+                assert_eq!(e.search_display.status(), ("1 of 1".into(), false, true));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn find_bar_keeps_last_result_and_ignores_step_or_replace_while_searching(
+        cx: &mut TestAppContext,
+    ) {
+        let original = "a = set()\nplain\nb = set()\nother\nc = set()\n";
+        let (_dir, window) = open_find_test_window(cx, original);
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        let m = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        window
+            .update(cx, |e, w, cx| w.focus(&e.input.focus_handle(cx), cx))
+            .unwrap();
+        cx.simulate_keystrokes(&format!("{m}-f"));
+        cx.simulate_input("set");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("f3");
+        let replace = cx.debug_bounds("replace-with").unwrap();
+        cx.simulate_click(
+            replace.origin + point(px(3.), px(3.)),
+            gpui::Modifiers::default(),
+        );
+        cx.simulate_input("get");
+        cx.run_until_parked();
+        let after_plain = "a = set()\nplain".len();
+        window
+            .update(cx, |e, w, cx| {
+                assert_eq!(e.search_display.status(), ("2 of 3".into(), false, true));
+                e.input
+                    .update(cx, |i, cx| i.select_range(after_plain..after_plain, cx));
+                w.focus(&e.input.focus_handle(cx), cx);
+            })
+            .unwrap();
+        // Right after an edit, before the background search answers: the bar
+        // keeps its settled status and is not marked bad, while step and
+        // replace refuse to use old offsets.
+        cx.update(|w, cx| {
+            w.dispatch_keystroke(
+                gpui::Keystroke {
+                    modifiers: gpui::Modifiers::default(),
+                    key: "x".into(),
+                    key_char: Some("x".into()),
+                },
+                cx,
+            );
+        });
+        let edited = "a = set()\nplainx\nb = set()\nother\nc = set()\n";
+        cx.update(|w, cx| {
+            w.dispatch_keystroke(gpui::Keystroke::parse("f3").unwrap(), cx);
+        });
+        window
+            .update(cx, |e, _, cx| {
+                assert!(e.matches.is_empty());
+                assert_eq!(e.search_display.status(), ("2 of 3".into(), false, true));
+                e.step_match(true, cx);
+                e.replace_matches(false, cx);
+                e.replace_matches(true, cx);
+                let input = e.input.read(cx);
+                assert_eq!(input.content.as_ref(), edited);
+                assert_eq!(
+                    input.selection_range(),
+                    (after_plain + 1)..(after_plain + 1)
+                );
+                assert_eq!(e.search_display.status(), ("2 of 3".into(), false, true));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |e, _, cx| {
+                assert_eq!(e.matches.len(), 3);
+                assert_eq!(e.match_index, 1);
+                assert_eq!(e.search_display.status(), ("2 of 3".into(), false, true));
+                assert_eq!(
+                    e.input.read(cx).selection_range(),
+                    (after_plain + 1)..(after_plain + 1)
+                );
+            })
+            .unwrap();
+        // A query with no match stays unbad while running, then turns bad once
+        // the finished search finds nothing.
+        let find = cx.debug_bounds("find-query").unwrap();
+        cx.simulate_click(
+            find.origin + point(px(3.), px(3.)),
+            gpui::Modifiers::default(),
+        );
+        cx.simulate_keystrokes(&format!("{m}-a"));
+        cx.update(|w, cx| {
+            for ch in "missing".chars() {
+                let key = ch.to_string();
+                w.dispatch_keystroke(
+                    gpui::Keystroke {
+                        modifiers: gpui::Modifiers::default(),
+                        key: key.clone(),
+                        key_char: Some(key),
+                    },
+                    cx,
+                );
+            }
+        });
+        window
+            .update(cx, |e, _, _| {
+                assert!(e.matches.is_empty());
+                assert_eq!(e.search_display.status(), ("2 of 3".into(), false, true));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |e, _, _| {
+                assert!(e.matches.is_empty());
+                assert_eq!(
+                    e.search_display.status(),
+                    ("No results".into(), true, false)
+                );
             })
             .unwrap();
     }
