@@ -2549,6 +2549,126 @@ mod tests {
             })
             .unwrap();
     }
+    #[gpui::test]
+    fn opening_and_reopening_a_changes_tab_jumps_to_first_change_and_keeps_preview(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let repo = Repo::new();
+        let cwd = repo.cwd();
+        let base: Vec<String> = (1..=320)
+            .map(|n| format!("const row_{n} = {n};\n"))
+            .collect();
+        let long_path = repo.0.join("long.js");
+        std::fs::write(&long_path, base.concat()).unwrap();
+        repo.git(&["add", "long.js"]);
+        repo.git(&["commit", "-m", "long"]);
+        let mut modified = base.clone();
+        modified[219] = "const row_220 = 2200;\n".into();
+        std::fs::write(&long_path, modified.concat()).unwrap();
+        let path = long_path.to_string_lossy().into_owned();
+        let permanent = std::rc::Rc::new(std::cell::Cell::new(false));
+        let window = cx.update(|cx| {
+            cx.set_global(crate::settings::Preferences::default());
+            crate::input::bind(cx);
+            cx.open_window(
+                gpui::WindowOptions {
+                    window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::new(
+                        gpui::point(px(0.), px(0.)),
+                        gpui::size(px(520.), px(360.)),
+                    ))),
+                    ..Default::default()
+                },
+                |_, cx| {
+                    let git = cx.new(|cx| ProjectGit::new(cwd.clone(), cx));
+                    cx.new(|cx| ReviewPane::new(git, Default::default(), cx))
+                },
+            )
+            .unwrap()
+        });
+        let tab = ReviewTab::Changes {
+            cwd: cwd.clone(),
+            path: Some(path.clone()),
+            staged: Some(false),
+        };
+        let permanent_seen = permanent.clone();
+        let _events = window
+            .update(cx, |pane, _, cx| {
+                pane.open_file(tab.clone(), false, cx);
+                pane.set_visible(true, cx);
+                cx.subscribe(&cx.entity(), move |_, _, event: &ReviewEvent, _| {
+                    if matches!(event, ReviewEvent::Permanent) {
+                        permanent_seen.set(true);
+                    }
+                })
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        let settle = |visual: &mut gpui::VisualTestContext| {
+            visual.run_until_parked();
+            visual
+                .executor()
+                .advance_clock(std::time::Duration::from_millis(200));
+            visual.run_until_parked();
+            visual.refresh().unwrap();
+        };
+        settle(visual);
+
+        let editor = window
+            .update(visual, |pane, _, cx| {
+                let editor = pane.active_editor().unwrap();
+                assert!(editor.read(cx).show_diff);
+                assert!(!editor.read(cx).dirty);
+                let input = editor.read(cx).input.read(cx);
+                let scroll = input.scroll_top();
+                let row_top = input.row_top(219);
+                assert!(scroll > 0. && scroll < row_top);
+                assert!(row_top + 20. <= scroll + input.viewport_height());
+                editor
+            })
+            .unwrap();
+        assert!(!permanent.get(), "jump must not make a preview permanent");
+
+        // Scroll away, switch to another tab and back: view stays where scrolled.
+        editor.update(visual, |e, cx| {
+            e.input.update(cx, |i, cx| i.set_scroll_top(0., cx));
+        });
+        visual.refresh().unwrap();
+        window
+            .update(visual, |pane, _, cx| {
+                pane.open(
+                    ReviewTab::File {
+                        cwd: cwd.clone(),
+                        path: repo.0.join("a.txt").to_string_lossy().into_owned(),
+                    },
+                    cx,
+                );
+                pane.select(0, cx);
+            })
+            .unwrap();
+        settle(visual);
+        assert_eq!(
+            editor.read_with(visual, |e, cx| e.input.read(cx).scroll_top()),
+            0.
+        );
+
+        // Opening the same changes tab again is a new opening and jumps again.
+        window
+            .update(visual, |pane, _, cx| pane.open_file(tab.clone(), false, cx))
+            .unwrap();
+        settle(visual);
+        editor.read_with(visual, |e, cx| {
+            assert!(!e.dirty);
+            let input = e.input.read(cx);
+            let scroll = input.scroll_top();
+            let row_top = input.row_top(219);
+            assert!(scroll > 0. && scroll < row_top);
+            assert!(row_top + 20. <= scroll + input.viewport_height());
+        });
+        assert!(
+            !permanent.get(),
+            "reopening must keep the preview tab a preview"
+        );
+    }
     fn file(relative: &str, staged: bool, unstaged: bool) -> ChangedFile {
         ChangedFile {
             path: format!("/r/{relative}"),

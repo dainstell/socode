@@ -142,6 +142,138 @@ mod tests {
     }
 
     #[gpui::test]
+    fn clicking_a_changed_file_in_the_commit_panel_jumps_and_keeps_list_focus(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::Focusable;
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            cx.set_global(crate::settings::Preferences::default());
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init"]);
+        let base: Vec<String> = (1..=320)
+            .map(|n| format!("function fn_{n}() {{ return {n}; }}\n"))
+            .collect();
+        let file = root.join("alarmManagementPage.js");
+        std::fs::write(&file, base.concat()).unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "base"]);
+        let mut modified = base.clone();
+        modified[219] = "function fn_220() { return 2200; }\n".into();
+        std::fs::write(&file, modified.concat()).unwrap();
+
+        let cwd = root.to_string_lossy().into_owned();
+        let path = file.to_string_lossy().into_owned();
+        let store = socode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let session = store.create("claude", &cwd).unwrap();
+        let session_id = session.id;
+        let mut state = Workspace {
+            new_layout_boxy: false,
+            ..Default::default()
+        };
+        state.add_project(&cwd);
+        state.open(session_id);
+        let saved = serde_json::to_string(&state).unwrap();
+        let store = Arc::new(Mutex::new(store));
+        let window = cx.update(|cx| {
+            crate::input::bind(cx);
+            crate::file_editor::bind(cx);
+            cx.open_window(
+                gpui::WindowOptions {
+                    window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::new(
+                        point(px(0.), px(0.)),
+                        gpui::size(px(1200.), px(700.)),
+                    ))),
+                    ..Default::default()
+                },
+                |_, cx| cx.new(|cx| Shell::new(store, vec![session], cwd.clone(), Some(saved), cx)),
+            )
+            .unwrap()
+        });
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        let changes = window
+            .update(visual, |shell, w, cx| {
+                shell.open(session_id, w, cx);
+                shell.ensure_right_panel(w, cx);
+                shell.set_right_panel_open(true, w, cx);
+                let panel = shell.right_panel.as_ref().unwrap().clone();
+                panel.update(cx, |p, cx| {
+                    p.select(crate::right_panel::RightTab::Changes, cx)
+                });
+                panel.read(cx).changes.clone()
+            })
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .update(visual, |_, w, cx| {
+                let focus = changes.read(cx).list_focus().clone();
+                w.focus(&focus, cx);
+                changes.update(cx, |_, cx| {
+                    cx.emit(crate::changes::ChangesEvent::OpenDiff {
+                        cwd: cwd.clone(),
+                        path: Some(path.clone()),
+                        staged: Some(false),
+                    });
+                });
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual
+            .executor()
+            .advance_clock(std::time::Duration::from_millis(200));
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+
+        window
+            .update(visual, |shell, w, cx| {
+                assert!(
+                    changes.read(cx).list_focus().is_focused(w),
+                    "the Commit panel file list keeps keyboard focus after the click and jump"
+                );
+                let review = shell
+                    .reviews
+                    .values()
+                    .next()
+                    .expect("diff preview pane opened");
+                let editor = review.read(cx).active_editor().unwrap();
+                assert!(!editor.focus_handle(cx).contains_focused(w, cx));
+                let input = editor.read(cx).input.read(cx);
+                let scroll = input.scroll_top();
+                let row_top = input.row_top(219);
+                assert_eq!(input.caret(), input.editor_analysis().changes[0].from);
+                assert!(
+                    scroll > 0.
+                        && scroll < row_top
+                        && row_top + 20. <= scroll + input.viewport_height(),
+                    "first change is visible with context: scroll={scroll}, row_top={row_top}"
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
     fn a_file_tab_opens_its_files_history_and_escape_closes_it(cx: &mut TestAppContext) {
         cx.update(|cx| cx.set_reduce_motion(true));
         let (window, _, session) = window(cx);
