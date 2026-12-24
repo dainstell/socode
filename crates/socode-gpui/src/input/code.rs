@@ -935,11 +935,23 @@ impl Input {
         }
     }
     pub(crate) fn set_editor_analysis(&mut self, analysis: Analysis, cx: &mut Context<Self>) {
+        let caret = self.cursor();
         if let Some(code) = &mut self.code {
             code.folded.retain(|fold| analysis.folds.contains(fold));
+            if code.reveal_change.is_some() {
+                if let Some(index) = analysis
+                    .changes
+                    .iter()
+                    .position(|change| change.from == caret)
+                {
+                    code.reveal_change = Some(index);
+                } else {
+                    code.reveal_change = None;
+                    code.reveal = true;
+                }
+            }
             code.analysis = Arc::new(analysis);
             code.layout_width = None;
-            code.reveal_change = None;
             cx.notify();
         }
     }
@@ -3240,6 +3252,112 @@ mod feature_tests {
                 assert_eq!(code.deleted_rows[0].2, "const value = 1;");
                 assert_eq!(code.tops[0], TOP_PADDING + i.line_height);
                 assert_eq!(i.content.as_ref(), "const value = 2;\n");
+            })
+            .unwrap();
+    }
+    #[gpui::test]
+    fn reveal_change_survives_an_analysis_update_before_paint(cx: &mut TestAppContext) {
+        let window = editor(cx);
+        let original: String = (0..300)
+            .map(|n| format!("const line_{n} = {n};\n"))
+            .collect();
+        let current = original.replace("const line_200 = 200;", "const line_200 = 2000;");
+        let shifted_baseline = original.replace("const line_10 = 10;", "const line_10 = 100;");
+        let initial = crate::editor_analysis::analyze("a.js", &current, Some(&original)).unwrap();
+        let shifted =
+            crate::editor_analysis::analyze("a.js", &current, Some(&shifted_baseline)).unwrap();
+        let clean = crate::editor_analysis::analyze("a.js", &current, Some(&current)).unwrap();
+        assert_eq!(initial.changes.len(), 1);
+        assert_eq!(shifted.changes.len(), 2);
+        assert_eq!(initial.changes[0].from, shifted.changes[1].from);
+        assert!(clean.changes.is_empty());
+
+        window
+            .update(cx, |i, _, cx| {
+                i.set_editor_path("a.js".into());
+                i.set_editor_diff(true, true);
+                i.set_text(current.clone(), cx);
+                i.select_range(0..0, cx);
+                i.set_editor_analysis(initial.clone(), cx);
+            })
+            .unwrap();
+        cx.refresh().unwrap();
+
+        // A new analysis arrives between reveal_change and the next paint while
+        // the caret is still at the start of a change, now at a different index.
+        window
+            .update(cx, |i, _, cx| {
+                assert_eq!(i.scroll_y, px(0.));
+                i.reveal_change(0, cx);
+                i.set_editor_analysis(shifted.clone(), cx);
+            })
+            .unwrap();
+        cx.refresh().unwrap();
+        window
+            .update(cx, |i, _, _| {
+                let code = i.code.as_ref().unwrap();
+                let span = code.change_spans[1];
+                let expected = span.top - 4. * i.line_height;
+                assert!(
+                    (i.scroll_y.as_f32() - expected).abs() <= 1.,
+                    "expected change reveal with context near {expected}, got {}",
+                    i.scroll_y.as_f32()
+                );
+            })
+            .unwrap();
+
+        // When the new analysis no longer has a change at the caret, fall back
+        // to revealing the caret row instead of dropping the scroll.
+        window
+            .update(cx, |i, _, cx| {
+                i.set_editor_analysis(initial.clone(), cx);
+                i.scroll_y = px(0.);
+                i.code.as_mut().unwrap().clear_reveal();
+                cx.notify();
+            })
+            .unwrap();
+        cx.refresh().unwrap();
+        window
+            .update(cx, |i, _, cx| {
+                assert_eq!(i.scroll_y, px(0.));
+                i.reveal_change(0, cx);
+                i.set_editor_analysis(clean, cx);
+            })
+            .unwrap();
+        cx.refresh().unwrap();
+        window
+            .update(cx, |i, _, _| {
+                let code = i.code.as_ref().unwrap();
+                let row_top = code.top(code.row(i.cursor()), i.line_height);
+                let top = i.scroll_y.as_f32();
+                let height = i.bounds.unwrap().size.height.as_f32();
+                assert!(
+                    row_top >= top && row_top + i.line_height <= top + height,
+                    "expected caret row at {row_top} inside [{top}, {}]",
+                    top + height
+                );
+            })
+            .unwrap();
+
+        // When no reveal was pending, an analysis update must not scroll.
+        window
+            .update(cx, |i, _, cx| {
+                i.scroll_y = px(0.);
+                i.code.as_mut().unwrap().clear_reveal();
+                cx.notify();
+            })
+            .unwrap();
+        cx.refresh().unwrap();
+        window
+            .update(cx, |i, _, cx| {
+                assert_eq!(i.scroll_y, px(0.));
+                i.set_editor_analysis(initial, cx);
+            })
+            .unwrap();
+        cx.refresh().unwrap();
+        window
+            .update(cx, |i, _, _| {
+                assert_eq!(i.scroll_y, px(0.));
             })
             .unwrap();
     }
