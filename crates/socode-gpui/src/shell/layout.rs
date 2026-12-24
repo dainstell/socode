@@ -1309,4 +1309,131 @@ mod tests {
         );
         assert!(visual.debug_bounds("mono-overview-panel").is_some());
     }
+
+    #[gpui::test]
+    fn corner_controls_show_tooltips_and_keep_clicking(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (window, _, _) = window(cx);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+
+        let hover = |visual: &mut gpui::VisualTestContext, position: gpui::Point<gpui::Pixels>| {
+            visual.simulate_mouse_move(position, None, gpui::Modifiers::default());
+            visual.executor().advance_clock(Duration::from_secs(2));
+            visual.run_until_parked();
+            visual.refresh().unwrap();
+        };
+        let expect_tip = |visual: &mut gpui::VisualTestContext, selector: &'static str| {
+            let empty = visual.debug_bounds("main-pane-frame").unwrap().center();
+            hover(visual, empty);
+            assert!(
+                visual.debug_bounds("theme-tip").is_none(),
+                "tooltip should clear before hovering {selector}"
+            );
+            let bounds = visual.debug_bounds(selector).expect(selector);
+            hover(visual, bounds.center());
+            visual
+                .debug_bounds("theme-tip")
+                .unwrap_or_else(|| panic!("hovering {selector} should show a tooltip"))
+        };
+
+        // Panel closed without uncommitted changes.
+        window
+            .update(visual, |shell, _, cx| {
+                assert!(!shell.workspace.right_panel_open);
+                shell.git.update(cx, |git, cx| {
+                    git.stats = Some(socode_core::scm::DiffStats {
+                        files: 0,
+                        additions: 0,
+                        deletions: 0,
+                    });
+                    cx.notify();
+                });
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        expect_tip(visual, "project-diff-stat");
+        let plain_toggle_tip = expect_tip(visual, "toggle-right-panel");
+
+        // Panel closed with uncommitted changes (the toggle carries the dot).
+        window
+            .update(visual, |shell, _, cx| {
+                shell.git.update(cx, |git, cx| {
+                    git.stats = Some(socode_core::scm::DiffStats {
+                        files: 3,
+                        additions: 50,
+                        deletions: 0,
+                    });
+                    cx.notify();
+                });
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        expect_tip(visual, "project-diff-stat");
+        let dot_toggle_tip = expect_tip(visual, "toggle-right-panel");
+        assert!(
+            dot_toggle_tip.size.width > plain_toggle_tip.size.width,
+            "the toggle tooltip with the changes dot should use the longer dot label"
+        );
+
+        // Classic corner with the panel open: both selected and unselected tabs
+        // plus the diff stat, search button and panel toggle show tooltips.
+        window
+            .update(visual, |shell, w, cx| {
+                shell.workspace.right_panel_width = 420.;
+                shell.toggle_right_panel(w, cx);
+                shell
+                    .right_panel
+                    .as_ref()
+                    .unwrap()
+                    .update(cx, |panel, cx| panel.select(RightTab::Files, cx));
+                shell.invalidate_chrome(cx);
+                cx.notify();
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        for selector in [
+            "right-panel-explorer",
+            "right-panel-history",
+            "right-panel-worktrees",
+            "project-diff-stat",
+            "titlebar-file-search",
+        ] {
+            expect_tip(visual, selector);
+        }
+        let open_toggle_tip = expect_tip(visual, "toggle-right-panel");
+        assert_eq!(
+            open_toggle_tip.size.width, plain_toggle_tip.size.width,
+            "with the panel open the toggle hides the dot and uses the plain label"
+        );
+
+        // Clicking a tab after showing its tooltip still selects it.
+        expect_tip(visual, "right-panel-history");
+        let history = visual.debug_bounds("right-panel-history").unwrap();
+        visual.simulate_click(history.center(), Default::default());
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, _, cx| {
+                assert_eq!(
+                    shell.right_panel.as_ref().unwrap().read(cx).tab(),
+                    RightTab::Graph
+                );
+            })
+            .unwrap();
+
+        // Clicking the toggle after showing its tooltip still closes the panel.
+        expect_tip(visual, "toggle-right-panel");
+        let toggle = visual.debug_bounds("toggle-right-panel").unwrap();
+        visual.simulate_click(toggle.center(), Default::default());
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, _, _| {
+                assert!(!shell.workspace.right_panel_open);
+            })
+            .unwrap();
+    }
 }

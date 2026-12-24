@@ -1451,6 +1451,66 @@ fn titlebar_details_tabs_switch_pages_and_keep_activity_and_habit_actions(cx: &m
 }
 
 #[gpui::test]
+fn mono_overview_tabs_and_toggle_show_tooltips(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    s.window
+        .update(cx, |shell, _, cx| {
+            shell.workspace.right_panel_width = 400.;
+            s.manager.update(cx, |m, cx| {
+                m.settings = None;
+                cx.notify();
+            })
+        })
+        .unwrap();
+    let visual = &mut gpui::VisualTestContext::from_window(s.window.into(), cx);
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+
+    let hover = |visual: &mut gpui::VisualTestContext, position: gpui::Point<gpui::Pixels>| {
+        visual.simulate_mouse_move(position, None, gpui::Modifiers::default());
+        visual
+            .executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+    };
+    let expect_tip = |visual: &mut gpui::VisualTestContext, selector: &'static str| {
+        let empty = visual.debug_bounds("main-pane-frame").unwrap().center();
+        hover(visual, empty);
+        assert!(
+            visual.debug_bounds("theme-tip").is_none(),
+            "tooltip should clear before hovering {selector}"
+        );
+        let bounds = visual.debug_bounds(selector).expect(selector);
+        hover(visual, bounds.center());
+        assert!(
+            visual.debug_bounds("theme-tip").is_some(),
+            "hovering {selector} should show a tooltip"
+        );
+    };
+
+    expect_tip(visual, "mono-overview-Documents");
+    let documents = visual.debug_bounds("mono-overview-Documents").unwrap();
+    visual.simulate_click(documents.center(), Default::default());
+    visual.run_until_parked();
+    assert!(
+        s.manager
+            .read_with(visual, |m, _| m.overview_tab == OverviewTab::Documents)
+    );
+
+    expect_tip(visual, "toggle-right-panel");
+    let toggle = visual.debug_bounds("toggle-right-panel").unwrap();
+    visual.simulate_click(toggle.center(), Default::default());
+    visual.run_until_parked();
+    s.window
+        .update(visual, |shell, _, _| {
+            assert!(!shell.workspace.right_panel_open);
+        })
+        .unwrap();
+}
+
+#[gpui::test]
 fn mono_details_fit_the_panel_and_closed_panels_keep_the_corner(cx: &mut TestAppContext) {
     let s = setup(cx);
     cx.update(|cx| cx.set_reduce_motion(true));

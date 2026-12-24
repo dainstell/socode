@@ -419,6 +419,76 @@ fn a_feature_tab_joins_the_right_panel_where_it_was_left_and_goes_when_removed(
 }
 
 #[gpui::test]
+fn a_feature_tab_in_the_right_panel_shows_a_tooltip(cx: &mut TestAppContext) {
+    let (window, mut visual, _) = shell(cx);
+    let visual = &mut visual;
+    window
+        .update(visual, |shell, _, cx| {
+            shell.workspace.classic_layout = false;
+            shell.workspace.new_layout_boxy = true;
+            shell.layout_changed(cx);
+        })
+        .unwrap();
+    feature(window, visual, |window, cx| {
+        panel_tabs::show(
+            PanelTab {
+                id: "fake-outline",
+                title: "Outline",
+                icon: "clock",
+                view: cx.new(|_| FakeView("fake-outline-view")).into(),
+                focus: None,
+                closable: true,
+                on_close: None,
+            },
+            cx,
+        );
+        assert!(panel_tabs::reveal("fake-outline", window, cx));
+    });
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+
+    let hover = |visual: &mut VisualTestContext, position: gpui::Point<gpui::Pixels>| {
+        visual.simulate_mouse_move(position, None, gpui::Modifiers::default());
+        visual.executor().advance_clock(Duration::from_secs(2));
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+    };
+    let expect_tip = |visual: &mut VisualTestContext, selector: &'static str| {
+        let empty = visual.debug_bounds("main-pane-frame").unwrap().center();
+        hover(visual, empty);
+        assert!(
+            visual.debug_bounds("theme-tip").is_none(),
+            "tooltip should clear before hovering {selector}"
+        );
+        let bounds = visual.debug_bounds(selector).expect(selector);
+        hover(visual, bounds.center());
+        assert!(
+            visual.debug_bounds("theme-tip").is_some(),
+            "hovering {selector} should show a tooltip"
+        );
+    };
+
+    // Selected feature tab.
+    expect_tip(visual, "fake-outline");
+
+    // Unselected feature tab.
+    window
+        .update(visual, |shell, _, cx| {
+            shell
+                .right_panel
+                .as_ref()
+                .unwrap()
+                .update(cx, |panel, cx| panel.select(RightTab::Files, cx));
+            shell.invalidate_chrome(cx);
+            cx.notify();
+        })
+        .unwrap();
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    expect_tip(visual, "fake-outline");
+}
+
+#[gpui::test]
 fn a_footer_chip_shows_while_it_has_something_to_report_and_lists_its_rows(
     cx: &mut TestAppContext,
 ) {
