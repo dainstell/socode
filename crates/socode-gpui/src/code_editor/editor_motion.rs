@@ -161,6 +161,7 @@ impl Input {
             self.move_to(target, cx);
         }
         self.scroll_y = px(scroll);
+        self.user_scroll = self.user_scroll.wrapping_add(1);
     }
     pub(in crate::input) fn page_up(&mut self, _: &PageUp, _: &mut Window, cx: &mut Context<Self>) {
         self.page(false, false, cx);

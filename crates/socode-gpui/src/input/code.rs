@@ -1274,6 +1274,7 @@ impl Input {
                 .max(px(0.))
                 .min((px(code.total()) - height).max(px(0.)));
             self.scroll_x = (self.scroll_x - delta.x).max(px(0.)).min(code.max_width);
+            self.user_scroll = self.user_scroll.wrapping_add(1);
             code.clear_reveal();
             cx.stop_propagation();
             cx.notify();
@@ -1306,6 +1307,7 @@ impl Input {
             let row = code.row(marker.pos);
             self.scroll_y =
                 px((code.top(row, self.line_height) - rail.size.height.as_f32() / 2.).max(0.));
+            self.user_scroll = self.user_scroll.wrapping_add(1);
             code.clear_reveal();
             w.focus(&self.focus, cx);
         } else {
@@ -1330,6 +1332,7 @@ impl Input {
             };
             code.drag_offset = Some(offset);
             self.scroll_y = px(metrics.scroll_from_pointer(y, offset));
+            self.user_scroll = self.user_scroll.wrapping_add(1);
             code.clear_reveal();
         }
         cx.notify();
@@ -1372,6 +1375,7 @@ impl Input {
             );
             self.scroll_y =
                 px(metrics.scroll_from_pointer((e.position.y - rail.top()).as_f32(), offset));
+            self.user_scroll = self.user_scroll.wrapping_add(1);
             code.clear_reveal();
             cx.notify();
             return true;

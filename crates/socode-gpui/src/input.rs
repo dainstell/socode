@@ -402,6 +402,8 @@ pub struct Input {
     bounds: Option<Bounds<Pixels>>,
     scroll_x: Pixels,
     scroll_y: Pixels,
+    /// Incremented on explicit scrolling (not layout clamping or paint reveals).
+    user_scroll: u64,
     manual_scroll: bool,
     reveal_in_parent: bool,
     reveal_pending: bool,
@@ -463,6 +465,7 @@ impl Input {
             bounds: None,
             scroll_x: px(0.),
             scroll_y: px(0.),
+            user_scroll: 0,
             manual_scroll: false,
             reveal_in_parent: false,
             reveal_pending: false,
@@ -1562,6 +1565,7 @@ impl Input {
         let step = (overshoot / 4.).clamp(-limit, limit);
         let step = if step.abs() < 1. { step.signum() } else { step };
         self.scroll_y = (self.scroll_y + px(step)).max(px(0.)).min(max);
+        self.user_scroll = self.user_scroll.wrapping_add(1);
         self.drag_select(cx);
         true
     }

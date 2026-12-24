@@ -208,6 +208,7 @@ impl Input {
         let row = code.row(self.selection.start);
         code.clear_reveal();
         self.scroll_y = px((code.top(row, line_height) - depth as f32 * line_height).max(0.));
+        self.user_scroll = self.user_scroll.wrapping_add(1);
         cx.notify();
         true
     }

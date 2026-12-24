@@ -497,6 +497,9 @@ impl ReviewPane {
                     FileEditor::new(path.clone(), self.git.clone(), cx)
                 };
                 editor.show_diff = show_diff;
+                if show_diff {
+                    editor.jump_to_first_change(cx);
+                }
                 editor
             }))
         } else {
@@ -618,6 +621,12 @@ impl ReviewPane {
                 self.sources[ix].loaded.clear();
             }
             self.state.active = ix;
+            if self.sources[ix].editor_mode
+                && let Some(editor) = &self.sources[ix].editor
+                && editor.read(cx).show_diff
+            {
+                editor.update(cx, |editor, cx| editor.jump_to_first_change(cx));
+            }
         } else {
             let source = self.source(tab, cx);
             self.sources.push(source);

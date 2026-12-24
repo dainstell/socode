@@ -254,6 +254,16 @@ fn map_offset(offset: usize, old: &str, new: &str) -> usize {
     }
 }
 
+/// One-shot request to land on the first diff change when a Changes tab opens,
+/// waiting for both the document and the Git baseline to settle.
+struct PendingChangeJump {
+    wait_load: bool,
+    wait_git: bool,
+    scroll: u64,
+    selection: std::ops::Range<usize>,
+    content: SharedString,
+}
+
 pub(crate) struct FileEditor {
     pub path: String,
     git: Entity<ProjectGit>,
@@ -318,6 +328,7 @@ pub(crate) struct FileEditor {
     markdown: Option<Entity<TranscriptView>>,
     markdown_source: SharedString,
     navigation: Option<(usize, usize)>,
+    pending_change_jump: Option<PendingChangeJump>,
     /// The caret offset last reported to the navigation history, while the
     /// editor has focus. Losing focus forgets it, so coming back reports the
     /// place again and a return from another file is a step of its own.
@@ -383,7 +394,10 @@ impl FileEditor {
                 this.change_index = index;
                 this.apply_change(stage, cx);
             }),
-            cx.observe(&input, |_, _, cx| cx.notify()),
+            cx.observe(&input, |this, _, cx| {
+                this.cancel_change_jump_if_interacted(cx);
+                cx.notify();
+            }),
             cx.subscribe(&input, |this, _, event: &input::EditorNotice, cx| {
                 this.show_notice(event.0.clone(), cx)
             }),
@@ -484,14 +498,98 @@ impl FileEditor {
             markdown: None,
             markdown_source: "".into(),
             navigation: None,
+            pending_change_jump: None,
             reported_caret: None,
             _subscriptions: subscriptions,
             poll: None,
         }
     }
     pub(crate) fn navigate(&mut self, line: usize, column: usize, cx: &mut Context<Self>) {
+        self.pending_change_jump = None;
         self.navigation = Some((line, column));
         self.apply_navigation(cx);
+    }
+    fn change_jump_snapshot(&self, cx: &App) -> (u64, std::ops::Range<usize>, SharedString) {
+        let input = self.input.read(cx);
+        (
+            input.user_scroll(),
+            input.selection_range(),
+            input.content.clone(),
+        )
+    }
+    fn sync_change_jump_snapshot(&mut self, cx: &App) {
+        let (scroll, selection, content) = self.change_jump_snapshot(cx);
+        if let Some(pending) = &mut self.pending_change_jump {
+            pending.scroll = scroll;
+            pending.selection = selection;
+            pending.content = content;
+        }
+    }
+    fn cancel_change_jump_if_interacted(&mut self, cx: &App) {
+        let Some(pending) = &self.pending_change_jump else {
+            return;
+        };
+        let (scroll, selection, content) = self.change_jump_snapshot(cx);
+        if pending.scroll != scroll || pending.selection != selection || pending.content != content
+        {
+            self.pending_change_jump = None;
+        }
+    }
+    fn settle_skipped_load(&mut self) {
+        if !self.loading {
+            if self.document.is_some() {
+                if let Some(pending) = &mut self.pending_change_jump {
+                    pending.wait_load = false;
+                }
+            } else {
+                self.pending_change_jump = None;
+            }
+        }
+    }
+    /// Arms a one-shot jump to the first diff change once both the document
+    /// and the Git baseline are loaded and analysed.
+    pub(crate) fn jump_to_first_change(&mut self, cx: &mut Context<Self>) {
+        if !self.show_diff {
+            return;
+        }
+        self.navigation = None;
+        let (scroll, selection, content) = self.change_jump_snapshot(cx);
+        self.pending_change_jump = Some(PendingChangeJump {
+            wait_load: true,
+            wait_git: true,
+            scroll,
+            selection,
+            content,
+        });
+        if self.visible {
+            self.load(false, cx);
+            self.settle_skipped_load();
+            if self.pending_change_jump.is_some() {
+                self.refresh_git(cx);
+            }
+        }
+    }
+    fn try_finish_change_jump(&mut self, cx: &mut Context<Self>) {
+        self.cancel_change_jump_if_interacted(cx);
+        let Some(pending) = &self.pending_change_jump else {
+            return;
+        };
+        if pending.wait_load
+            || pending.wait_git
+            || self.document.is_none()
+            || self.analysis.is_some()
+        {
+            return;
+        }
+        self.pending_change_jump = None;
+        if !self.show_diff || self.git_original.is_none() {
+            return;
+        }
+        if self.input.read(cx).editor_analysis().changes.is_empty() {
+            return;
+        }
+        self.go_to_change(0, cx);
+        self.reported_caret = Some(self.input.read(cx).caret());
     }
     /// Tells the navigation history where the caret is, so Back and Forward
     /// (⌘⌥← and ⌘⌥→) return to the places the user has been.
@@ -512,6 +610,9 @@ impl FileEditor {
         )
     }
     fn report_caret(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.pending_change_jump.is_some() {
+            return;
+        }
         let focused = self.document.is_some()
             && !self.preview
             && self.input.focus_handle(cx).is_focused(window);
@@ -572,6 +673,7 @@ impl FileEditor {
         }
         if visible && !was {
             self.load(false, cx);
+            self.settle_skipped_load();
             self.refresh_git(cx);
             self.start_polling(cx);
         }
@@ -628,6 +730,7 @@ impl FileEditor {
         // read as bytes: as an image document it could not be saved.
         if self.opens_as_bytes(cx) {
             self.disk_stamp = None;
+            self.pending_change_jump = None;
             self.load_plugin_bytes(force, cx);
             return;
         }
@@ -651,6 +754,9 @@ impl FileEditor {
             let _ = this.update(cx, |this, cx| {
                 this.loading = false;
                 let Some((stamp, result)) = result else {
+                    // The file is as last read: the load a jump waits for is done.
+                    this.settle_skipped_load();
+                    this.try_finish_change_jump(cx);
                     return;
                 };
                 this.disk_stamp = stamp.filter(|_| result.is_ok());
@@ -665,10 +771,18 @@ impl FileEditor {
                                 .as_ref()
                                 .is_some_and(|old| old.disk == doc.disk)
                         {
+                            if let Some(pending) = &mut this.pending_change_jump {
+                                pending.wait_load = false;
+                            }
+                            this.try_finish_change_jump(cx);
                             return;
                         }
                         if this.dirty && !force {
                             this.disk_changed = true;
+                            if let Some(pending) = &mut this.pending_change_jump {
+                                pending.wait_load = false;
+                            }
+                            this.try_finish_change_jump(cx);
                             cx.notify();
                             return;
                         }
@@ -679,10 +793,15 @@ impl FileEditor {
                         this.unsupported = None;
                         let first = this.document.is_none();
                         let text = doc.text.clone();
+                        this.cancel_change_jump_if_interacted(cx);
                         this.document = Some(doc);
                         this.input.update(cx, |input, cx| {
                             input.reload_file(text, !first && !force, cx);
                         });
+                        if let Some(pending) = &mut this.pending_change_jump {
+                            pending.wait_load = false;
+                        }
+                        this.sync_change_jump_snapshot(cx);
                         this.document_loaded(cx);
                         if first {
                             this.attach_plugin_editor(cx);
@@ -711,6 +830,7 @@ impl FileEditor {
                         height,
                         original_size,
                     }) => {
+                        this.pending_change_jump = None;
                         if this.dirty && !force {
                             this.disk_changed = true;
                             cx.notify();
@@ -759,6 +879,7 @@ impl FileEditor {
                         modified,
                         source,
                     }) => {
+                        this.pending_change_jump = None;
                         if this.dirty && !force {
                             this.disk_changed = true;
                             cx.notify();
@@ -795,6 +916,7 @@ impl FileEditor {
                         cx.emit(FileEvent::Dirty);
                     }
                     Ok(Document::Unsupported(reason)) => {
+                        this.pending_change_jump = None;
                         if this.dirty && !force {
                             this.disk_changed = true;
                             cx.notify();
@@ -810,6 +932,7 @@ impl FileEditor {
                         cx.emit(FileEvent::Dirty);
                     }
                     Err(error) => {
+                        this.pending_change_jump = None;
                         this.error = Some(error);
                     }
                 }
@@ -870,6 +993,7 @@ impl FileEditor {
             .strip_prefix(&cwd)
             .map(|p| p.to_string_lossy().into_owned())
         else {
+            self.pending_change_jump = None;
             return;
         };
         let work = cx.background_executor().spawn(async move {
@@ -891,15 +1015,22 @@ impl FileEditor {
         self.git_task = Some(cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
+                this.git_task = None;
                 let original = result.map(|(original, staged, line_ending)| {
                     this.git_staged = staged;
                     this.git_line_ending = line_ending;
                     original
                 });
+                if let Some(pending) = &mut this.pending_change_jump {
+                    pending.wait_git = false;
+                }
                 if this.git_original != original {
                     this.git_original = original;
-                    this.schedule_analysis(cx);
+                    if this.document.is_some() {
+                        this.schedule_analysis(cx);
+                    }
                 }
+                this.try_finish_change_jump(cx);
             });
         }));
     }
@@ -939,15 +1070,21 @@ impl FileEditor {
             let (result, outline) = work.await;
             let _ = this.update(cx, |this, cx| {
                 if this.input.read(cx).content == text && this.git_original == original {
+                    this.analysis = None;
                     let outline = Arc::new(outline);
                     this.extensions.outline = outline.clone();
                     this.input
                         .update(cx, |input, cx| input.set_editor_outline(outline, cx));
                     match result {
-                        Ok(analysis) => this
-                            .input
-                            .update(cx, |input, cx| input.set_editor_analysis(analysis, cx)),
-                        Err(error) => eprintln!("monocode: editor analysis failed: {error}"),
+                        Ok(analysis) => {
+                            this.input
+                                .update(cx, |input, cx| input.set_editor_analysis(analysis, cx));
+                            this.try_finish_change_jump(cx);
+                        }
+                        Err(error) => {
+                            eprintln!("monocode: editor analysis failed: {error}");
+                            this.pending_change_jump = None;
+                        }
                     }
                 }
             });
@@ -1427,6 +1564,7 @@ impl FileEditor {
         cx.notify();
     }
     fn step_change(&mut self, backwards: bool, cx: &mut Context<Self>) {
+        self.pending_change_jump = None;
         let len = self.input.read(cx).editor_analysis().changes.len();
         if len == 0 {
             return;
