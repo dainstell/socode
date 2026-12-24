@@ -1415,20 +1415,28 @@ impl FileEditor {
             });
         }
     }
-    fn step_change(&mut self, backwards: bool, cx: &mut Context<Self>) {
-        let changes = &self.input.read(cx).editor_analysis().changes;
-        if changes.is_empty() {
+    fn go_to_change(&mut self, index: usize, cx: &mut Context<Self>) {
+        let len = self.input.read(cx).editor_analysis().changes.len();
+        if len == 0 {
             return;
         }
-        self.change_index = if backwards {
+        self.change_index = index.min(len - 1);
+        self.preview = false;
+        self.input
+            .update(cx, |i, cx| i.reveal_change(self.change_index, cx));
+        cx.notify();
+    }
+    fn step_change(&mut self, backwards: bool, cx: &mut Context<Self>) {
+        let len = self.input.read(cx).editor_analysis().changes.len();
+        if len == 0 {
+            return;
+        }
+        let next = if backwards {
             self.change_index.saturating_sub(1)
         } else {
-            (self.change_index + 1).min(changes.len() - 1)
+            (self.change_index + 1).min(len - 1)
         };
-        let from = changes[self.change_index].from;
-        self.input
-            .update(cx, |i, cx| i.select_range(from..from, cx));
-        cx.notify();
+        self.go_to_change(next, cx);
     }
     fn revert_all_changes(&mut self, cx: &mut Context<Self>) {
         if !self.git_state(cx).tracked {

@@ -65,6 +65,10 @@ pub(super) struct Code {
     offsets: Vec<usize>,
     visible: Vec<(usize, WrappedLine)>,
     reveal: bool,
+    /// Pending diff change to place in view with context on the next prepaint.
+    reveal_change: Option<usize>,
+    /// Measured vertical span of each diff change in `analysis.changes`.
+    change_spans: Vec<ChangeSpan>,
     max_width: Pixels,
     wrap: bool,
     layout_width: Option<Pixels>,
@@ -111,6 +115,16 @@ pub(super) struct Code {
     /// Where the sticky lines were drawn, and where a press on each goes.
     sticky: Vec<(Bounds<Pixels>, usize)>,
     sticky_hovered: bool,
+}
+/// Measured vertical bounds of one diff change in document coordinates.
+#[derive(Clone, Copy, Debug)]
+struct ChangeSpan {
+    /// Top of the change, including any deleted rows drawn above its first line.
+    top: f32,
+    /// Bottom of its deleted rows and first changed line (or caret line for pure deletions).
+    first_bottom: f32,
+    /// Bottom of the whole change.
+    bottom: f32,
 }
 /// A caret other than the primary one, with the text it selects.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -188,6 +202,8 @@ impl Code {
             offsets: vec![0],
             visible: Vec::new(),
             reveal: true,
+            reveal_change: None,
+            change_spans: Vec::new(),
             max_width: px(0.),
             wrap: true,
             layout_width: None,
@@ -217,6 +233,10 @@ impl Code {
             sticky: Vec::new(),
             sticky_hovered: false,
         }
+    }
+    pub(super) fn clear_reveal(&mut self) {
+        self.reveal = false;
+        self.reveal_change = None;
     }
     fn row(&self, offset: usize) -> usize {
         self.offsets
@@ -907,6 +927,7 @@ impl Input {
             code.wrap = wrap;
             code.layout_width = None;
             code.reveal = true;
+            code.reveal_change = None;
             if wrap {
                 self.scroll_x = px(0.);
             }
@@ -918,7 +939,26 @@ impl Input {
             code.folded.retain(|fold| analysis.folds.contains(fold));
             code.analysis = Arc::new(analysis);
             code.layout_width = None;
+            code.reveal_change = None;
             cx.notify();
+        }
+    }
+    /// Moves the caret to the start of the `index`th diff change and places
+    /// the change in view with context above it on the next prepaint.
+    pub(crate) fn reveal_change(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some((from, to)) = self
+            .code
+            .as_ref()
+            .and_then(|code| code.analysis.changes.get(index))
+            .map(|change| (change.from, change.to.max(change.from)))
+        else {
+            return;
+        };
+        self.unfold_range(&(from..to));
+        self.select_range(from..from, cx);
+        if let Some(code) = &mut self.code {
+            code.reveal = false;
+            code.reveal_change = Some(index);
         }
     }
     pub(crate) fn cursor_location(&self) -> (usize, usize) {
@@ -956,7 +996,7 @@ impl Input {
             self.scroll_x = scroll.x;
             self.scroll_y = scroll.y;
             if let Some(code) = &mut self.code {
-                code.reveal = false;
+                code.clear_reveal();
             }
         } else {
             self.select_range(0..0, cx);
@@ -1037,6 +1077,8 @@ impl Input {
             );
             code.visible.clear();
             code.reveal = true;
+            code.reveal_change = None;
+            code.change_spans.clear();
             code.max_width = px(0.);
             code.layout_width = None;
             code.tops = (0..=code.offsets.len())
@@ -1068,6 +1110,7 @@ impl Input {
     pub(super) fn reveal_code(&mut self) {
         if let Some(code) = &mut self.code {
             code.reveal = true;
+            code.reveal_change = None;
         }
     }
     pub(super) fn indent(&mut self, _: &Indent, w: &mut Window, cx: &mut Context<Self>) {
@@ -1231,7 +1274,7 @@ impl Input {
                 .max(px(0.))
                 .min((px(code.total()) - height).max(px(0.)));
             self.scroll_x = (self.scroll_x - delta.x).max(px(0.)).min(code.max_width);
-            code.reveal = false;
+            code.clear_reveal();
             cx.stop_propagation();
             cx.notify();
         }
@@ -1263,7 +1306,7 @@ impl Input {
             let row = code.row(marker.pos);
             self.scroll_y =
                 px((code.top(row, self.line_height) - rail.size.height.as_f32() / 2.).max(0.));
-            code.reveal = false;
+            code.clear_reveal();
             w.focus(&self.focus, cx);
         } else {
             let metrics = Metrics::new(
@@ -1287,7 +1330,7 @@ impl Input {
             };
             code.drag_offset = Some(offset);
             self.scroll_y = px(metrics.scroll_from_pointer(y, offset));
-            code.reveal = false;
+            code.clear_reveal();
         }
         cx.notify();
         true
@@ -1329,7 +1372,7 @@ impl Input {
             );
             self.scroll_y =
                 px(metrics.scroll_from_pointer((e.position.y - rail.top()).as_f32(), offset));
-            code.reveal = false;
+            code.clear_reveal();
             cx.notify();
             return true;
         }
@@ -1980,13 +2023,16 @@ impl Element for CodeElement {
             let width = (bounds.size.width - gutter - px(WIDTH + 12.)).max(px(1.));
             if code.layout_width != Some(width) {
                 let mut tops = Vec::with_capacity(code.offsets.len() + 1);
+                let mut row_bottoms = Vec::with_capacity(code.offsets.len());
                 let mut y = TOP_PADDING;
                 let mut deleted_rows = Vec::new();
+                let mut deleted_tops = vec![None; code.analysis.changes.len()];
                 let mut deletion_changes = code
                     .analysis
                     .changes
                     .iter()
-                    .filter(|c| c.kind != "add")
+                    .enumerate()
+                    .filter(|(_, c)| c.kind != "add")
                     .peekable();
                 let sample = w.text_system().shape_line(
                     "M".into(),
@@ -2005,16 +2051,17 @@ impl Element for CodeElement {
                 for row in 0..code.offsets.len() {
                     while deletion_changes
                         .peek()
-                        .is_some_and(|c| code.row(c.from) < row)
+                        .is_some_and(|(_, c)| code.row(c.from) < row)
                     {
                         deletion_changes.next();
                     }
                     if !code.hidden(row) && code.diff {
                         while deletion_changes
                             .peek()
-                            .is_some_and(|c| code.row(c.from) == row)
+                            .is_some_and(|(_, c)| code.row(c.from) == row)
                         {
-                            let change = deletion_changes.next().unwrap();
+                            let (change_ix, change) = deletion_changes.next().unwrap();
+                            deleted_tops[change_ix] = Some(y);
                             let mut offset = 0;
                             for (n, text) in change
                                 .original
@@ -2055,6 +2102,7 @@ impl Element for CodeElement {
                     }
                     tops.push(y);
                     if code.hidden(row) {
+                        row_bottoms.push(y);
                         continue;
                     }
                     let start = code.offsets[row];
@@ -2069,12 +2117,40 @@ impl Element for CodeElement {
                             .height
                             .as_f32()
                     };
+                    row_bottoms.push(y);
                 }
                 tops.push(y);
+                let change_spans: Vec<ChangeSpan> = code
+                    .analysis
+                    .changes
+                    .iter()
+                    .enumerate()
+                    .map(|(ix, change)| {
+                        let first = code.display_row(change.from);
+                        let top = deleted_tops[ix].unwrap_or(tops[first]);
+                        let first_bottom = if change.kind == "del" {
+                            tops[first] + i.line_height
+                        } else {
+                            row_bottoms[first]
+                        };
+                        let bottom = if change.kind == "del" {
+                            first_bottom
+                        } else {
+                            let last = code.display_row(change.to).max(first);
+                            row_bottoms[last]
+                        };
+                        ChangeSpan {
+                            top,
+                            first_bottom,
+                            bottom,
+                        }
+                    })
+                    .collect();
                 let code = i.code.as_mut().unwrap();
                 code.char_width = char_width;
                 code.tops = tops;
                 code.deleted_rows = deleted_rows;
+                code.change_spans = change_spans;
                 code.layout_width = Some(width);
             }
         });
@@ -2090,7 +2166,31 @@ impl Element for CodeElement {
         );
         let wrap = code.wrap.then_some(text_bounds.size.width);
         let mut scroll = point(i.scroll_x, i.scroll_y);
-        if code.reveal {
+        if let Some(span) = code.reveal_change.and_then(|ix| code.change_spans.get(ix)) {
+            let height = bounds.size.height.as_f32();
+            let lh = i.line_height;
+            if span.bottom <= height {
+                scroll.y = px(0.);
+            } else {
+                let lead = span.first_bottom - span.top;
+                let room = if lead <= height {
+                    height - lead
+                } else {
+                    (height - lh).max(0.)
+                };
+                let context = (4. * lh).min(room);
+                let mut target = (span.top - context).max(0.);
+                let sticky_bottom = code
+                    .sticky_lines(target, lh)
+                    .last()
+                    .map_or(0., |s| s.y + lh);
+                if sticky_bottom > span.top - target && sticky_bottom < height {
+                    target = (span.top - sticky_bottom).max(0.);
+                }
+                scroll.y = px(target);
+            }
+            scroll.x = px(0.);
+        } else if code.reveal {
             let row = code.display_row(i.cursor());
             let caret_line = shape(i, row, wrap, w);
             let p = line_position(
@@ -2650,7 +2750,7 @@ impl Element for CodeElement {
             i.scroll_x = state.scroll.x;
             i.scroll_y = state.scroll.y;
             let code = i.code.as_mut().unwrap();
-            code.reveal = false;
+            code.clear_reveal();
             code.rail = Some(rail);
             code.markers = markers;
             code.sticky = sticky;

@@ -351,7 +351,7 @@ impl Input {
         if top != self.scroll_y {
             self.scroll_y = top;
             if let Some(code) = &mut self.code {
-                code.reveal = false;
+                code.clear_reveal();
             }
             cx.notify();
         }
@@ -386,7 +386,7 @@ impl Input {
         let scroll = self.scroll_y.as_f32();
         if top < scroll || top + self.line_height > scroll + height {
             self.scroll_y = px((top - height / 2.).max(0.));
-            code.reveal = false;
+            code.clear_reveal();
             cx.notify();
         }
     }
