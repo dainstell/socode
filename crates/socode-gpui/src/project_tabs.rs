@@ -103,6 +103,7 @@ pub(crate) fn tab_button(
         .role(Role::Tab)
         .aria_label(label.text)
         .aria_selected(selected)
+        .tooltip(tip(label.text))
         .group(id)
         .cursor_pointer()
         .px(px(6. + 2. * open))

@@ -242,14 +242,14 @@ pub(crate) fn diff_stat(
 ) -> Stateful<gpui::Div> {
     let added = format_integer(stats.map_or(0, |s| s.additions.max(0)));
     let deleted = format_integer(stats.map_or(0, |s| s.deletions.max(0)));
+    let label = format!("Open Changes: {added} lines added, {deleted} lines deleted");
     let scale = diff_stat_scale(width - 18., diff_stat_width(stats) - 18.);
     div()
         .id("project-diff-stat")
         .debug_selector(|| "project-diff-stat".into())
         .role(Role::Button)
-        .aria_label(format!(
-            "Open Changes: {added} lines added, {deleted} lines deleted"
-        ))
+        .aria_label(label.clone())
+        .tooltip(tip(label))
         .w(px(width))
         .h(px(24.))
         .flex_shrink_0()
