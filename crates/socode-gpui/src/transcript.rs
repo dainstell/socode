@@ -764,8 +764,9 @@ pub(crate) struct TranscriptView {
     highlight_order: VecDeque<(u64, usize)>,
     highlight_bytes: usize,
     copied: Option<u64>,
-    /// Each code chunk's horizontal scroll, which also sizes its scrollbar.
-    code_scrolls: HashMap<(u64, usize), gpui::ScrollHandle>,
+    /// Each code fence's horizontal scroll, shared by its parts, which also
+    /// sizes its scrollbar.
+    code_scrolls: HashMap<u64, gpui::ScrollHandle>,
     code_drag: Option<CodeDrag>,
     copied_response: Option<(usize, Instant)>,
     note_pending: HashSet<usize>,
@@ -4580,7 +4581,8 @@ impl TranscriptView {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         self.highlight(&fence, cx);
-        let first = lines.start == 0;
+        let part_start = lines.start;
+        let first = part_start == 0;
         let last = lines.end == fence.lines.len();
         let key = fence.key;
         let code = fence.code.clone();
@@ -4593,13 +4595,12 @@ impl TranscriptView {
             let (line, column) = location.unwrap_or((fence.start_line, 1));
             format!("{path}:{line}:{column}")
         });
-        let handle = self
-            .code_scrolls
-            .entry((key, lines.start))
-            .or_default()
-            .clone();
-        let scrollbar = self.code_scrollbar(&handle, cx);
+        let handle = self.code_scrolls.entry(key).or_default().clone();
+        let scrollbar = last
+            .then(|| self.code_scrollbar(&handle, part_start, cx))
+            .flatten();
         div()
+            .debug_selector(move || format!("code-part-{part_start}"))
             .relative()
             .w_full()
             .min_w_0()
@@ -4735,7 +4736,8 @@ impl TranscriptView {
                     .restrict_scroll_to_axis()
                     .track_scroll(&handle)
                     .w_full()
-                    .py(px(10.))
+                    .when(first, |d| d.pt(px(10.)))
+                    .when(last, |d| d.pb(px(10.)))
                     .pr_2()
                     .when(first && !fence.label.is_empty(), |d| {
                         d.border_t_1().border_color(content(0.1))
@@ -4761,6 +4763,7 @@ impl TranscriptView {
     fn code_scrollbar(
         &self,
         handle: &gpui::ScrollHandle,
+        part_start: usize,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
         const MARGIN: f32 = 8.;
@@ -4780,6 +4783,7 @@ impl TranscriptView {
         Some(
             div()
                 .id("code-scrollbar")
+                .debug_selector(move || format!("code-scrollbar-part-{part_start}"))
                 .absolute()
                 .left(px(MARGIN))
                 .right(px(MARGIN))

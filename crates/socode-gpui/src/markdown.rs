@@ -1023,6 +1023,7 @@ pub(crate) fn code_lines_selected(
                 child
             };
             div()
+                .debug_selector(move || format!("code-line-{ix}"))
                 .flex()
                 .min_w_full()
                 .line_height(px(20.))

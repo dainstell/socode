@@ -697,16 +697,22 @@ impl TranscriptView {
             Body::Interjection(note) => vec![note.text.clone()],
             _ => return px(0.),
         };
-        let code = matches!(&row.body, Body::Markdown(md) if matches!(md.part, Part::Code { .. }));
+        let code_top = match &row.body {
+            Body::Markdown(md) => match &md.part {
+                Part::Code { lines, .. } => Some(if lines.start == 0 { 10. } else { 0. }),
+                _ => None,
+            },
+            _ => None,
+        };
         let total: usize = segments.iter().map(String::len).sum();
         let mut passed = 0;
         let mut before = 0;
         for (line, text) in segments.iter().enumerate() {
             let ranges = matcher.ranges(text);
             if let Some(range) = ranges.get(index - passed) {
-                return if code {
-                    // Code lines are 20px each, under the block's padding.
-                    px(10. + line as f32 * 20.)
+                return if let Some(top) = code_top {
+                    // Code lines are 20px each; only the first part has top padding.
+                    px(top + line as f32 * 20.)
                 } else {
                     height * ((before + range.start) as f32 / total.max(1) as f32)
                 };
