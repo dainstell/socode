@@ -1011,7 +1011,15 @@ pub(super) fn markdown_text(
             markdown::resolve_file_links(&mut row, base);
         }
         let rendered = if let markdown::Part::Code { fence, lines } = &row.part {
-            view.code(fence.clone(), lines.clone(), fence.key as usize, cx)
+            let mut hasher = std::hash::DefaultHasher::new();
+            (identity, index, fence.key, lines.start).hash(&mut hasher);
+            view.code(
+                fence.clone(),
+                lines.clone(),
+                hasher.finish() as usize,
+                None,
+                cx,
+            )
         } else {
             markdown::body(
                 &row,
@@ -1023,6 +1031,9 @@ pub(super) fn markdown_text(
         };
         body = body.child(
             div()
+                .id(SharedString::from(format!(
+                    "agent-md-row:{identity}:{index}"
+                )))
                 .w_full()
                 .min_w_0()
                 .flex()

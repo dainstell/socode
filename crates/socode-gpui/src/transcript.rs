@@ -4577,7 +4577,8 @@ impl TranscriptView {
         &mut self,
         fence: Arc<Fence>,
         lines: std::ops::Range<usize>,
-        ix: usize,
+        id: usize,
+        row: Option<usize>,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         self.highlight(&fence, cx);
@@ -4644,7 +4645,7 @@ impl TranscriptView {
                         })
                         .child(
                             div()
-                                .id(("code-file-link", ix))
+                                .id(("code-file-link", id))
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
@@ -4731,7 +4732,7 @@ impl TranscriptView {
             })
             .child(
                 div()
-                    .id(("code-scroll", ix))
+                    .id(("code-scroll", id))
                     .overflow_x_scroll()
                     .restrict_scroll_to_axis()
                     .track_scroll(&handle)
@@ -4746,13 +4747,17 @@ impl TranscriptView {
                         &fence,
                         lines,
                         self.highlights.get(&key).and_then(|v| v.as_deref()),
-                        self.mark.as_ref().map(|mark| mark.marks(self.rows[ix].key)),
-                        self.text_selection(
-                            self.rows[ix].key,
-                            self.messages[self.rows[ix].message].start,
-                            self.messages[self.rows[ix].message].role == "assistant",
-                            cx,
-                        ),
+                        row.and_then(|ix| {
+                            self.mark.as_ref().map(|mark| mark.marks(self.rows[ix].key))
+                        }),
+                        row.and_then(|ix| {
+                            self.text_selection(
+                                self.rows[ix].key,
+                                self.messages[self.rows[ix].message].start,
+                                self.messages[self.rows[ix].message].role == "assistant",
+                                cx,
+                            )
+                        }),
                     )),
             )
             .children(scrollbar)
@@ -5417,7 +5422,7 @@ impl TranscriptView {
                 let prepared = self.markdown_cache.get(row.key, md);
                 let md = &prepared.row;
                 let body = if let Part::Code { fence, lines } = &md.part {
-                    self.code(fence.clone(), lines.clone(), ix, cx)
+                    self.code(fence.clone(), lines.clone(), ix, Some(ix), cx)
                 } else if let Part::Visual { id, caption } = &md.part {
                     self.placed_visual(id, caption, cx)
                 } else if let Part::Image { url, alt } = &md.part {
