@@ -1113,4 +1113,486 @@ mod tests {
         );
         visual.run_until_parked();
     }
+
+    fn numbered_lines(count: usize, wide_line: Option<usize>) -> String {
+        (1..=count)
+            .map(|n| {
+                if wide_line == Some(n) {
+                    format!("line {n:04} {}", "x".repeat(200))
+                } else {
+                    format!("line {n:04}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn tall_code_window(
+        cx: &mut TestAppContext,
+        lang: &str,
+        code: &str,
+        height: f32,
+    ) -> gpui::WindowHandle<TranscriptView> {
+        use gpui::{Bounds, WindowBounds, WindowOptions, point, size};
+        let window = cx.update(|cx| {
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.), px(0.)),
+                        size(px(700.), px(height)),
+                    ))),
+                    ..Default::default()
+                },
+                |_, cx| cx.new(|_| TranscriptView::new()),
+            )
+            .unwrap()
+        });
+        let text = format!("Intro\n\n```{lang}\n{code}\n```\n\nOutro");
+        window
+            .update(cx, |view, _, cx| {
+                view.patch(
+                    0,
+                    vec![Row {
+                        role: "assistant".into(),
+                        text,
+                        first: true,
+                        sent_at: None,
+                    }],
+                    cx,
+                );
+            })
+            .unwrap();
+        for _ in 0..3 {
+            window.update(cx, |_, _, cx| cx.notify()).unwrap();
+            cx.refresh().unwrap();
+            cx.run_until_parked();
+        }
+        window
+    }
+
+    #[gpui::test]
+    fn a_long_code_block_joins_its_parts_shares_horizontal_scroll_and_shows_one_bar(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::{MouseButton, ScrollDelta, ScrollWheelEvent, VisualTestContext, point};
+        let wide = tall_code_window(cx, "text", &numbered_lines(32, Some(5)), 1200.);
+        wide.update(cx, |view, _, _| {
+            assert_eq!(
+                view.code_scrolls.len(),
+                1,
+                "both parts share one scroll handle"
+            );
+        })
+        .unwrap();
+        let visual = &mut VisualTestContext::from_window(wide.into(), cx);
+        let part_0 = visual.debug_bounds("code-part-0").expect("first part");
+        let part_1 = visual.debug_bounds("code-part-24").expect("second part");
+        assert_eq!(part_1.top(), part_0.bottom(), "no gap between parts");
+
+        let line_0 = visual.debug_bounds("code-line-0").expect("line 1");
+        let line_24 = visual.debug_bounds("code-line-23").expect("line 24");
+        let line_25 = visual.debug_bounds("code-line-24").expect("line 25");
+        let line_32 = visual.debug_bounds("code-line-31").expect("line 32");
+        assert_eq!(
+            line_25.top() - line_24.top(),
+            px(20.),
+            "line 25 is one line height below line 24"
+        );
+        assert_eq!(line_25.top(), line_24.bottom());
+
+        assert!(
+            visual.debug_bounds("code-scrollbar-part-0").is_none(),
+            "first part has no scrollbar"
+        );
+        let track = visual
+            .debug_bounds("code-scrollbar-part-24")
+            .expect("last part has the scrollbar");
+        let thumb = visual
+            .debug_bounds("code-scrollbar")
+            .expect("scrollbar thumb");
+        assert!(
+            track.top() >= line_32.bottom(),
+            "scrollbar sits below the last line: {track:?} vs {line_32:?}"
+        );
+        assert!(
+            thumb.top() >= line_32.bottom(),
+            "scrollbar thumb sits below the last line: {thumb:?} vs {line_32:?}"
+        );
+
+        let initial_0 = line_0.left();
+        let initial_24 = line_25.left();
+        assert_eq!(initial_0, initial_24);
+
+        let at_first = point(part_0.left() + px(100.), line_0.center().y);
+        visual.simulate_event(ScrollWheelEvent {
+            position: at_first,
+            delta: ScrollDelta::Pixels(point(px(-120.), px(0.))),
+            ..Default::default()
+        });
+        visual.run_until_parked();
+        let after_first_0 = visual.debug_bounds("code-line-0").unwrap().left();
+        let after_first_24 = visual.debug_bounds("code-line-24").unwrap().left();
+        assert!(
+            after_first_0 < initial_0,
+            "wheel over first part scrolls right: {after_first_0:?} < {initial_0:?}"
+        );
+        assert_eq!(
+            after_first_0, after_first_24,
+            "wheel over first part moves both parts equally"
+        );
+
+        let at_second = point(part_1.left() + px(100.), line_25.center().y);
+        visual.simulate_event(ScrollWheelEvent {
+            position: at_second,
+            delta: ScrollDelta::Pixels(point(px(60.), px(0.))),
+            ..Default::default()
+        });
+        visual.run_until_parked();
+        let after_second_0 = visual.debug_bounds("code-line-0").unwrap().left();
+        let after_second_24 = visual.debug_bounds("code-line-24").unwrap().left();
+        assert!(
+            after_second_0 > after_first_0,
+            "wheel over second part scrolls back left: {after_second_0:?} > {after_first_0:?}"
+        );
+        assert_eq!(
+            after_second_0, after_second_24,
+            "wheel over second part moves both parts equally"
+        );
+
+        let thumb = visual.debug_bounds("code-scrollbar").unwrap();
+        let from = thumb.center();
+        visual.simulate_mouse_down(from, MouseButton::Left, Default::default());
+        visual.simulate_mouse_move(
+            from + point(px(80.), px(0.)),
+            MouseButton::Left,
+            Default::default(),
+        );
+        visual.run_until_parked();
+        let after_drag_0 = visual.debug_bounds("code-line-0").unwrap().left();
+        let after_drag_24 = visual.debug_bounds("code-line-24").unwrap().left();
+        assert!(
+            after_drag_0 < after_second_0,
+            "dragging the bar scrolls the code: {after_drag_0:?} < {after_second_0:?}"
+        );
+        assert_eq!(
+            after_drag_0, after_drag_24,
+            "dragging the bar moves both parts equally"
+        );
+        visual.simulate_mouse_up(
+            from + point(px(80.), px(0.)),
+            MouseButton::Left,
+            Default::default(),
+        );
+        visual.run_until_parked();
+
+        let fits = tall_code_window(cx, "text", &numbered_lines(32, None), 1200.);
+        let visual = &mut VisualTestContext::from_window(fits.into(), cx);
+        assert!(
+            visual.debug_bounds("code-scrollbar").is_none(),
+            "a 32-line block that fits has no scrollbar"
+        );
+        assert!(visual.debug_bounds("code-scrollbar-part-0").is_none());
+        assert!(visual.debug_bounds("code-scrollbar-part-24").is_none());
+    }
+
+    #[gpui::test]
+    fn code_block_part_heights_add_up_to_one_header_lines_and_one_pair_of_paddings(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::VisualTestContext;
+        // One header (36px), header border (1px), top/bottom borders (2px), and
+        // one pair of 10px paddings (20px) = 59px of chrome around N * 20px lines.
+        const CHROME: f32 = 36. + 1. + 1. + 1. + 20.;
+        for (count, parts) in [
+            (24usize, vec!["code-part-0"]),
+            (25, vec!["code-part-0", "code-part-24"]),
+            (49, vec!["code-part-0", "code-part-24", "code-part-48"]),
+        ] {
+            let window = tall_code_window(cx, "text", &numbered_lines(count, None), 1400.);
+            let visual = &mut VisualTestContext::from_window(window.into(), cx);
+            let mut total = px(0.);
+            let mut previous_bottom = None;
+            for selector in &parts {
+                let bounds = visual.debug_bounds(selector).expect(selector);
+                if let Some(prev) = previous_bottom {
+                    assert_eq!(bounds.top(), prev, "{count}-line parts touch without gap");
+                }
+                previous_bottom = Some(bounds.bottom());
+                total += bounds.size.height;
+            }
+            assert_eq!(
+                total,
+                px(CHROME + count as f32 * 20.),
+                "{count}-line fence height equals one header, lines, and one pair of paddings"
+            );
+            if count == 49 {
+                let middle = visual.debug_bounds("code-part-24").unwrap();
+                assert_eq!(
+                    middle.size.height,
+                    px(24. * 20.),
+                    "a middle part has no header, border, or padding"
+                );
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn selecting_across_code_block_parts_copies_without_a_blank_line(cx: &mut TestAppContext) {
+        let view = cx.new(|_| TranscriptView::new());
+        let code = numbered_lines(32, None);
+        view.update(cx, |view, cx| {
+            view.patch(
+                0,
+                vec![Row {
+                    role: "assistant".into(),
+                    text: format!("```text\n{code}\n```"),
+                    first: true,
+                    sent_at: None,
+                }],
+                cx,
+            );
+            let code_rows: Vec<_> = view
+                .rows
+                .iter()
+                .filter(|row| {
+                    matches!(
+                        &row.body,
+                        Body::Markdown(md) if matches!(md.part, Part::Code { .. })
+                    )
+                })
+                .collect();
+            assert_eq!(code_rows.len(), 2);
+            let first_text = match &code_rows[0].body {
+                Body::Markdown(md) => crate::markdown::selection_text(md),
+                _ => unreachable!(),
+            };
+            let first_key = code_rows[0].key;
+            let second_key = code_rows[1].key;
+            let line_24_start = first_text.rfind("line 0024").unwrap();
+            {
+                let mut selection = view.selection.0.borrow_mut();
+                selection.response = 0;
+                selection.quote = true;
+                selection.anchor = Some(Position {
+                    row: first_key,
+                    byte: line_24_start,
+                });
+                selection.head = Some(Position {
+                    row: second_key,
+                    byte: "line 0025".len(),
+                });
+            }
+            assert_eq!(
+                view.selected_text().as_deref(),
+                Some("line 0024\nline 0025")
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn a_subagent_report_with_a_long_code_block_draws_without_panicking(cx: &mut TestAppContext) {
+        use gpui::{
+            Bounds, ScrollDelta, ScrollWheelEvent, VisualTestContext, WindowBounds, WindowOptions,
+            point, size,
+        };
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let window = cx.update(|cx| {
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.), px(0.)),
+                        size(px(700.), px(1200.)),
+                    ))),
+                    ..Default::default()
+                },
+                |_, cx| cx.new(|_| TranscriptView::new()),
+            )
+            .unwrap()
+        });
+        let code = numbered_lines(32, Some(5));
+        let mut call = ToolCall::new("sub-1", "Agent");
+        call.input = serde_json::json!({ "description": "Inspect code" }).to_string();
+        call.output = format!("Report:\n\n```text\n{code}\n```");
+        call.state = ToolState::Completed;
+        window
+            .update(cx, |view, _, cx| {
+                view.fold_work = false;
+                view.patch(
+                    0,
+                    vec![Row {
+                        role: "tool".into(),
+                        text: serde_json::to_string(&call).unwrap(),
+                        first: true,
+                        sent_at: None,
+                    }],
+                    cx,
+                );
+                view.phases.insert(0, true);
+                view.rebuild(0, cx);
+                view.toggle_agent_part("agent:0:sub-1".into(), true, 0, cx);
+            })
+            .unwrap();
+        for _ in 0..3 {
+            window.update(cx, |_, _, cx| cx.notify()).unwrap();
+            cx.refresh().unwrap();
+            cx.run_until_parked();
+        }
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        let part_0 = visual.debug_bounds("code-part-0").expect("part 0");
+        let line_0 = visual.debug_bounds("code-line-0").expect("line 1");
+        let line_24 = visual
+            .debug_bounds("code-line-23")
+            .expect("part 0 last line drawn in subagent report");
+        let line_25 = visual
+            .debug_bounds("code-line-24")
+            .expect("part 1 first line drawn in subagent report");
+        assert_eq!(line_25.top() - line_24.top(), px(20.));
+        assert!(visual.debug_bounds("code-scrollbar-part-0").is_none());
+        assert!(visual.debug_bounds("code-scrollbar-part-24").is_some());
+
+        // Horizontal scroll works across both parts inside the subagent report.
+        let before_0 = line_0.left();
+        visual.simulate_event(ScrollWheelEvent {
+            position: point(part_0.left() + px(100.), line_0.center().y),
+            delta: ScrollDelta::Pixels(point(px(-100.), px(0.))),
+            ..Default::default()
+        });
+        visual.run_until_parked();
+        let after_0 = visual.debug_bounds("code-line-0").unwrap().left();
+        let after_24 = visual.debug_bounds("code-line-24").unwrap().left();
+        assert!(after_0 < before_0);
+        assert_eq!(after_0, after_24);
+
+        // Focused subagent view draws the same code block without panicking.
+        window
+            .update(visual, |view, _, cx| {
+                view.set_subagent_focus(Some("sub-1".into()), cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("code-line-23").is_some());
+        assert!(visual.debug_bounds("code-line-24").is_some());
+    }
+
+    #[gpui::test]
+    fn a_very_long_code_block_stays_virtualized_and_new_parts_inherit_scroll_offset(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::{
+            Bounds, ScrollDelta, ScrollWheelEvent, VisualTestContext, WindowBounds, WindowOptions,
+            point, size,
+        };
+        let window = cx.update(|cx| {
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.), px(0.)),
+                        size(px(700.), px(600.)),
+                    ))),
+                    ..Default::default()
+                },
+                |_, cx| cx.new(|_| TranscriptView::new()),
+            )
+            .unwrap()
+        });
+        let code = numbered_lines(3000, Some(1));
+        window
+            .update(cx, |view, _, cx| {
+                view.patch(
+                    0,
+                    vec![Row {
+                        role: "assistant".into(),
+                        text: format!("```text\n{code}\n```"),
+                        first: true,
+                        sent_at: None,
+                    }],
+                    cx,
+                );
+                view.list.pause_following_tail();
+                view.list.scroll_to(ListOffset {
+                    item_ix: 0,
+                    offset_in_item: px(0.),
+                });
+            })
+            .unwrap();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+
+        // Measure a single render pass: only the rows near the viewport are drawn.
+        let (code_parts, target_ix) = window
+            .update(cx, |view, _, cx| {
+                let code_parts = view
+                    .rows
+                    .iter()
+                    .filter(|row| {
+                        matches!(
+                            &row.body,
+                            Body::Markdown(md) if matches!(md.part, Part::Code { .. })
+                        )
+                    })
+                    .count();
+                let target_ix = view
+                    .rows
+                    .iter()
+                    .position(|row| {
+                        matches!(
+                            &row.body,
+                            Body::Markdown(md)
+                                if matches!(&md.part, Part::Code { lines, .. } if lines.start == 2400)
+                        )
+                    })
+                    .expect("part starting at line 2400");
+                view.rendered = 0;
+                cx.notify();
+                (code_parts, target_ix)
+            })
+            .unwrap();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        assert_eq!(code_parts, 125, "3000 lines split into 125 24-line parts");
+        window
+            .update(cx, |view, _, _| {
+                assert!(
+                    view.rendered > 0 && view.rendered < 20,
+                    "only rows near the viewport were rendered, got {}",
+                    view.rendered
+                );
+            })
+            .unwrap();
+
+        // Scroll horizontally at the top, then jump to a far-down part: it draws
+        // with the same horizontal offset.
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        let part_0 = visual.debug_bounds("code-part-0").expect("part 0");
+        let line_0 = visual.debug_bounds("code-line-0").expect("line 1");
+        let initial_left = line_0.left();
+        visual.simulate_event(ScrollWheelEvent {
+            position: point(part_0.left() + px(100.), line_0.center().y),
+            delta: ScrollDelta::Pixels(point(px(-140.), px(0.))),
+            ..Default::default()
+        });
+        visual.run_until_parked();
+        let scrolled_left = visual.debug_bounds("code-line-0").unwrap().left();
+        assert!(scrolled_left < initial_left);
+
+        window
+            .update(visual, |view, _, cx| {
+                view.list.scroll_to(ListOffset {
+                    item_ix: target_ix,
+                    offset_in_item: px(0.),
+                });
+                cx.notify();
+            })
+            .unwrap();
+        visual.refresh().unwrap();
+        visual.run_until_parked();
+        let far_line = visual
+            .debug_bounds("code-line-2400")
+            .expect("line 2401 scrolled into view");
+        assert_eq!(
+            far_line.left(),
+            scrolled_left,
+            "a part scrolled into view later shares the horizontal offset"
+        );
+    }
 }
